@@ -29,7 +29,8 @@ test('a pubsub router can publish and query the local archive across concurrent 
     ]);
     assert.ok(report.accepted);
     local.content = 'tampered after signing';
-    assert.equal((await router.publish(local, localArchive)).accepted, false);
+    await assert.rejects(() => router.publish(local, localArchive), /invalid Nostr event id or signature/i);
+    await assert.rejects(() => separateConnection.publish(local, localArchive), /invalid Nostr event id or signature/i);
     const read = await router.query([{ authors: [owner], kinds: [1] }]);
     assert.ok(read.complete);
     assert.equal(
