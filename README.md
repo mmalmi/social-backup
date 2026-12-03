@@ -14,6 +14,8 @@ The X, Facebook and Instagram logos in sign-up are their owners' trademarks, use
 2. Visit your own profiles and scroll. The extension checks the public originals, signs confirmed public posts, and can send them and their media to your relays and media backup servers. A confirmed X reply to your own post is published as a Nostr reply to that post’s copy, so threads stay threads; other confirmed X replies are published as Nostr comments on the parent post’s X URL. Private and unconfirmed captures stay local. In **Sources**, you can type a username or select a signed-in account from an open tab, then choose **Save**. Posts that are in your backup get a flower with a check on X, Facebook and Instagram; the check compares post IDs on this device, and **Sources** has a switch to hide it. Click the mark to see the post's public copy on Iris. On these sites the toolbar icon shows a green dot while the backup is on, and a yellow or red mark when it needs you or posts are not saved; the popup says why.
 3. In **Backup**, choose your relays and sync your Nostr events. Use **Media → Back up media** to save attachments. **Download ZIP** exports signed events in `events.jsonl`, local captures, media metadata and Hashtree blocks.
 
+When a confirmed public X, Facebook or Instagram post exposes a direct video file, the extension saves it within your **Media** size limit and copies it to your selected Blossom servers. New posts use the URL returned by a public server. Temporary download and upload failures retry in the background. A preview-only source can supply a still image. Revisit your configured profile to recover videos from earlier captures. **Media → Attachments** shows the saved video links. Previously signed posts keep their original content and ID.
+
 The extension stores an unlocked signing key unencrypted in the browser profile. Save a copy during setup or with **Keys & access → Copy secret key** before locking, logging out or uninstalling. The archive ZIP excludes the signing key and can contain private posts. Deleting a local archive cannot recall published copies.
 
 ## Optional X links and tips
@@ -28,7 +30,7 @@ To switch keys, post and back up a newer X proof for the new key. Delete the old
 
 ## Signing in to Nostr websites
 
-The extension provides `window.nostr` to websites. When a site asks for a signature, you can allow or decline once, remember your choice for that event kind (such as reactions), or apply it to all signing requests from that site, including profile changes and deletions. Login has its own permission. Review and revoke a site's choices in **Account → Website permissions**.
+The extension provides `window.nostr` to websites. On a login or signing prompt, choose **Allow** beside **All operations** to let that site sign in and sign any Nostr event with your current profile without asking again. This includes profile changes and deletions. You can also allow or decline just the current request, or remember a choice for logins, one event kind, or all signatures. Review and revoke a site's choices in **Keys & access → Website permissions**.
 
 ## Development
 

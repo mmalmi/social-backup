@@ -1,7 +1,8 @@
-import type { Archive, BlossomDelivery } from './types.ts';
+import type { Archive, BlossomDelivery, Settings } from './types.ts';
 import { errorMessage } from './types.ts';
 import { openMediaBlocks, putBlossom, readMediaFile, BlossomResponseError } from './media-files.ts';
-import { xImageURLs, publicImageURL } from './x-media.ts';
+import { xImageURLs, publicCopyURL } from './capture-media.ts';
+import { activeVideoRefs } from './capture-videos.ts';
 import { publicMediaURL } from './media-refs.ts';
 import { shareableMediaHashes } from './legacy-x.ts';
 import type { Event } from 'nostr-tools/pure';
@@ -12,6 +13,7 @@ export async function queueBlossom(
   hashes: Iterable<string>,
   servers: string[],
   check: boolean,
+  capturedVideo = false,
 ) {
   const tx = db.transaction(['mediaFiles', 'blossomOutbox', 'meta'], 'readwrite');
   if (check) for (const server of servers) tx.objectStore('meta').delete(['blossomRetry', server]);
@@ -23,7 +25,7 @@ export async function queueBlossom(
       if (!check && file.copies.includes(server)) continue;
       const store = tx.objectStore('blossomOutbox');
       const old = await store.get([hash, server]);
-      if (check || !old) await store.put({ hash, server, attempts: 0, check });
+      if (check || !old) await store.put({ hash, server, attempts: 0, check, ...(capturedVideo && { capturedVideo }) });
       count++;
     }
   }
@@ -36,6 +38,7 @@ export async function deliverBlossom(
   servers: string[],
   options: {
     captureHandle?: string;
+    settings?: Settings;
     authorize: (hash: string, server: string) => Promise<Event>;
     fetcher: typeof fetch;
     signal: AbortSignal;
@@ -62,7 +65,7 @@ export async function deliverBlossom(
   async function deliver(row: BlossomDelivery) {
     const { hash, server } = row;
     const key: [string, string] = [hash, server];
-    if (!allowed.has(hash)) return;
+    if (!row.capturedVideo && !allowed.has(hash)) return;
     if ((row.retryAt ?? 0) > Date.now()) return;
     const file = await db.get('mediaFiles', hash);
     if (!file) {
@@ -71,6 +74,12 @@ export async function deliverBlossom(
     }
     let url = file.copyUrls?.[server];
     try {
+      // Recheck the public draft or signed source after reading potentially large local files.
+      // A retry can outlive a capture setting or an audience change.
+      const videoAllowed = async () => !!options.settings && (await activeVideoRefs(
+        db, options.settings, await db.getAllFromIndex('mediaRefs', 'sha256', hash),
+      )).length > 0;
+      if (row.capturedVideo && !await videoAllowed()) return;
       let present = false;
       if (row.check) {
         const response = await options.fetcher(new URL('/' + hash, server).href, {
@@ -88,9 +97,10 @@ export async function deliverBlossom(
       if (!present) {
         const bytes = await readMediaFile(blocks, file);
         const auth = await options.authorize(hash, server);
+        if (row.capturedVideo && !await videoAllowed()) return;
         options.signal.throwIfAborted();
         url = await putBlossom(server, hash, bytes, file.mime, auth, options.fetcher);
-        if (publicMediaURL(server) && !publicImageURL(url))
+        if (publicMediaURL(server) && !publicCopyURL(url))
           throw Error('The media backup server returned an unusable public link.');
       }
     } catch (error) {

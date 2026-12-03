@@ -5,12 +5,15 @@ import { openDB } from 'idb';
 import { sha256 } from '@hashtree/core';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { unzipSync, strFromU8 } from 'fflate';
-import { append, dump, openArchive } from '../src/archive.ts';
+import { append, dump, openArchive, saveSocialCaptures, stagePosts } from '../src/archive.ts';
 import { backupMedia, readMediaFile, putBlossom } from '../src/media-files.ts';
 import { mediaReferences } from '../src/media-refs.ts';
 import { deliverBlossom, queueBlossom } from '../src/blossom-sync.ts';
 import { shareableMediaHashes } from '../src/legacy-x.ts';
 import { hex } from '../src/model.ts';
+import { readyCaptureEntry } from '../src/capture-media.ts';
+import { validateSocialPost } from '../src/social.ts';
+import { readFile } from 'node:fs/promises';
 
 const key = generateSecretKey(),
   pubkey = getPublicKey(key);
@@ -20,6 +23,67 @@ const photo = 'https://old.example/image.jpg';
 const body = new Uint8Array(2 * 1024 * 1024 + 23).map((_, i) => i % 251);
 const digest = hex(await sha256(body));
 const imeta = ['imeta', 'url ' + photo, 'm image/jpeg', 'x ' + digest];
+test('video drafts retry temporary errors, respect the size limit, and recheck visibility before upload', async () => {
+  const db = await openArchive(crypto.randomUUID());
+  const url = 'https://video.twimg.com/ext_tw_video/123/movie.mp4';
+  const post = { author: 'alice', id: '123', time: 1234, visibility: 'public' as const, text: url, videos: [url] };
+  const server = 'https://backup.example';
+  const ready = () => readyCaptureEntry(db, post, [server], key, new Map(), pubkey);
+  const ref = () => db.get('mediaRefs', ['x:123', url]);
+  try {
+    await stagePosts(db, [post]);
+    await backupMedia(db, { fetcher: async () => new Response(null, { status: 503 }) });
+    assert.ok((await ref())!.retryAt! > Date.now());
+    assert.equal(await ready(), undefined);
+    await backupMedia(db, { maxMiB: 1, fetcher: async () => new Response(body, { headers: { 'content-type': 'video/mp4' } }) });
+    assert.match((await ref())!.error!, /1 MiB file limit/);
+    assert.equal((await ready())?.event.content, url);
+    await backupMedia(db, { fetcher: async () => new Response('#EXTM3U', { headers: { 'content-type': 'application/vnd.apple.mpegurl' } }) });
+    assert.equal(await db.count('mediaFiles'), 0);
+
+    await backupMedia(db, { fetcher: async () => new Response(await readFile('test/fixtures/clip.mp4'), { headers: { 'content-type': 'video/mp4' } }) });
+    const hash = (await ref())!.sha256!;
+    assert.equal(await ready(), undefined);
+    const settings = { pubkey, handle: 'alice', capture: true, relaySync: false, relays: [] };
+    await queueBlossom(db, [hash], [server], false, true);
+    let uploads = 0, signatures = 0;
+    const delivery = {
+      settings,
+      signal: new AbortController().signal,
+      fetcher: async () => { uploads++; return new Response(null, { status: 500 }); },
+      authorize: async () => {
+        signatures++;
+        await stagePosts(db, [{ ...post, visibility: 'private' }]);
+        return event('upload');
+      },
+    };
+    await deliverBlossom(db, [server], { ...delivery, settings: { ...settings, capture: false } });
+    assert.equal(signatures, 0);
+    await deliverBlossom(db, [server], delivery);
+    assert.equal(signatures, 1);
+    assert.equal(uploads, 0);
+    assert.equal((await ref())?.videoCapture, undefined);
+  } finally { db.close(); }
+});
+test('social video drafts keep videoCapture on transient unknown recaptures and reject invalid video URLs', async () => {
+  const db = await openArchive(crypto.randomUUID());
+  const video = 'https://scontent.xx.fbcdn.net/v/clip.mp4';
+  const base = {
+    source: 'facebook' as const, author: 'alice', id: '400',
+    url: 'https://www.facebook.com/alice/posts/400', time: 1234,
+    text: 'Clip', media: [video], videos: [video], visibility: 'public' as const,
+  };
+  try {
+    validateSocialPost(base, 'facebook', 'alice');
+    assert.throws(() => validateSocialPost({ ...base, videos: ['https://evil.example/clip.mp4'] }, 'facebook', 'alice'), /Invalid attachment/);
+    assert.throws(() => validateSocialPost({ ...base, videos: ['https://scontent.xx.fbcdn.net/v/clip.m3u8'] }, 'facebook', 'alice'), /Invalid attachment/);
+    await saveSocialCaptures(db, [base]);
+    await saveSocialCaptures(db, [{ ...base, visibility: 'unknown', videos: undefined }]);
+    assert.deepEqual((await db.get('mediaRefs', ['facebook:400', video]))?.videoCapture, { network: 'facebook', author: 'alice' });
+    await saveSocialCaptures(db, [{ ...base, visibility: 'private', videos: undefined }]);
+    assert.equal((await db.get('mediaRefs', ['facebook:400', video]))?.videoCapture, undefined);
+  } finally { db.close(); }
+});
 test('upgrading version 2 discovers existing media and preserves the signed event', async () => {
   const name = crypto.randomUUID(),
     note = event(photo, [imeta]);

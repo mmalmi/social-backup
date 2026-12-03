@@ -14,6 +14,6 @@
 <p id="localXCount" class="hint" hidden={!localX}>{count(localX ?? 0)} local only</p>
 <p id="xImageState" class="hint" hidden={!x?.media}>
   {#if x?.media}
-    {count(x.media)} {x.media === 1 ? 'post' : 'posts'} waiting for images{x.mediaError ? ' · ' + x.mediaError : ''}
+    {count(x.media)} {x.media === 1 ? 'post' : 'posts'} waiting for media{x.mediaError ? ' · ' + x.mediaError : ''}
   {/if}
 </p>

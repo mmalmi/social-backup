@@ -130,7 +130,7 @@ export async function approval(msg: Message<'approval'>, sessionKey: SessionKey)
     return { origin: request.origin, event: request.event, pubkey: request.pubkey };
   if (typeof msg.decision !== 'boolean') throw Error('Invalid approval decision.');
   const scope = msg.scope ?? 'once';
-  if (scope !== 'once' && scope !== 'kind' && !(scope === 'signing' && request.event))
+  if (scope !== 'once' && scope !== 'kind' && scope !== 'site' && !(scope === 'signing' && request.event))
     throw Error('Invalid permission scope for this request.');
   if (!msg.decision && scope === 'once') {
     request.finish(Error('Request declined.'));
@@ -154,12 +154,12 @@ export async function approval(msg: Message<'approval'>, sessionKey: SessionKey)
   requests.delete(msg.id);
   try {
     if (scope !== 'once') {
-      const kind = scope === 'signing' ? ALL_SIGNING : request.event?.kind ?? LOGIN;
-      await savePermission(request.pubkey, request.origin, kind, msg.decision);
+      const target = scope === 'site' ? 'site' : scope === 'signing' ? ALL_SIGNING : request.event?.kind ?? LOGIN;
+      await savePermission(request.pubkey, request.origin, target, msg.decision);
       revision++;
       for (const other of requests.values()) {
         if (other.origin !== request.origin || other.pubkey !== request.pubkey) continue;
-        if (kind === ALL_SIGNING ? !!other.event : (other.event?.kind ?? LOGIN) === kind)
+        if (target === 'site' || (target === ALL_SIGNING ? !!other.event : (other.event?.kind ?? LOGIN) === target))
           other.finish(Error('Website permission changed. Ask the site to try again.'));
       }
     }

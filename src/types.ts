@@ -49,6 +49,8 @@ export interface Capture {
   timeMs?: number;
   text: string;
   posters?: string[];
+  /** Direct video attachments identified in the independently fetched public original. */
+  videos?: string[];
   hasQuoteCard?: boolean;
   /** The X post this reply addresses, from its signed-out original. */
   replyTo?: { author: string; id: string };
@@ -81,6 +83,8 @@ export interface MediaReference {
   expected?: string;
   invalidHash: boolean;
   poster: boolean;
+  videoCapture?: { network: 'x' | SocialNetwork; author: string };
+  retryAt?: number;
   servers: string[];
   fallbacks: string[];
   status: 'pending' | 'saved' | 'unavailable' | 'poster only';
@@ -108,6 +112,7 @@ export interface BlossomDelivery {
   hash: string;
   server: string;
   check: boolean;
+  capturedVideo?: boolean;
   attempts: number;
   retryAt?: number;
   error?: string;
@@ -242,7 +247,7 @@ export interface TipTarget {
   proof: string;
 }
 export type Sign = (template: EventTemplate) => Promise<Event> | Event;
-export type ApprovalScope = 'once' | 'kind' | 'signing';
+export type ApprovalScope = 'once' | 'kind' | 'signing' | 'site';
 export interface Approval {
   origin: string;
   event?: EventTemplate;

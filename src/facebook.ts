@@ -1,4 +1,5 @@
 import type { SocialCapture } from './types.ts';
+import { directMetaVideo } from './social-media.ts';
 
 const base = 'https://www.facebook.com';
 const handlePath = /^\/([a-z0-9.]{1,80})\/?$/i;
@@ -110,7 +111,7 @@ function readAttachment(item: FBAttachment, media: string[], posters: string[], 
     return !!photo;
   }
   if (object?.__typename === 'Video') {
-    const video = cdn(object.playable_url_quality_hd) ?? cdn(object.playable_url);
+    const video = directMetaVideo(cdn(object.playable_url_quality_hd)) ?? directMetaVideo(cdn(object.playable_url));
     if (video) { media.push(video); return true; }
     const poster = cdn(object.preferred_thumbnail?.image?.uri);
     if (poster) { media.push(poster); posters.push(poster); }
@@ -296,10 +297,11 @@ export async function publicFacebookPost(parse: ParsePage, url: string, handle: 
   if (!profile) return;
   const messages = outer.querySelectorAll('[data-testid="post_message"]');
   if (messages.length > 1 || outer.querySelector('.text_exposed_hide,.see_more_link')) return;
-  const media: string[] = [], posters: string[] = [];
+  const media: string[] = [], posters: string[] = [], videos: string[] = [];
   for (const video of outer.querySelectorAll('video')) {
-    const videoURL = cdn(video.getAttribute('src')) ?? cdn(video.querySelector('source[src]')?.getAttribute('src'));
-    if (videoURL) { media.push(videoURL); continue; }
+    const sources = [video, ...video.querySelectorAll('source[src]')];
+    const videoURL = sources.map(el => directMetaVideo(cdn(el.getAttribute('src')))).find(Boolean);
+    if (videoURL) { media.push(videoURL); videos.push(videoURL); continue; }
     const poster = cdn(video.getAttribute('poster'));
     if (!poster) return;
     media.push(poster); posters.push(poster);
@@ -313,8 +315,10 @@ export async function publicFacebookPost(parse: ParsePage, url: string, handle: 
       media.push(photo);
     }
   }
-  return post(handle, id, Number(times[0].getAttribute('data-utime')),
+  const result = post(handle, id, Number(times[0].getAttribute('data-utime')),
     [messages[0] ? embedText(messages[0]) : '', ...new Set(ownQuotes)].filter(Boolean).join('\n\n'), media, 'public', posters);
+  if (result && videos.length) result.videos = videos;
+  return result;
 }
 
 export function createFacebookCollector(onPosts: (posts: SocialCapture[]) => void, fetcher: typeof fetch = fetch) {

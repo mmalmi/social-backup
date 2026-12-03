@@ -1,12 +1,14 @@
 import { publicMediaURL } from './media-refs.ts';
 import { applyQuotes, type QuoteLink } from './quotes.ts';
 import { finalizeEvent, type Event } from 'nostr-tools/pure';
-import type { Archive, Capture, Entry } from './types.ts';
+import type { Archive, Capture, Entry, SocialCapture } from './types.ts';
+import { socialTemplate } from './social.ts';
+import { isMetaMedia } from './social-media.ts';
 import { errorMessage } from './types.ts';
 import { xTemplate } from './model.ts';
 import { accountFetch, download, openMediaBlocks, storeDownloadedFile } from './media-files.ts';
 
-// Only X's image CDN is an automatic download source. Other links remain part of the post.
+// Only images on X's own CDN are discovered from bare links in a post.
 const linkPattern = /https?:\/\/[^\s<>"`]+/gi;
 const trimLink = (token: string) => token.replace(/[.,!?;:\])}]+$/, '');
 function isXImage(link: string) {
@@ -17,8 +19,8 @@ function isXImage(link: string) {
     return false;
   }
 }
-export function publicImageURL(value: string) {
-  return publicMediaURL(value) && !isXImage(value);
+export function publicCopyURL(value: string) {
+  return publicMediaURL(value) && !isXImage(value) && new URL(value).hostname !== 'video.twimg.com' && !isMetaMedia(value);
 }
 
 export function xImageURLs(text: string) {
@@ -29,46 +31,57 @@ export function xImageURLs(text: string) {
   ];
 }
 
-export async function readyXEntry(
+export async function readyCaptureEntry(
   db: Archive,
-  post: Capture,
+  post: Capture | SocialCapture,
   servers: string[],
   secret: Uint8Array,
   links: Map<string, QuoteLink>,
   owner: string,
   parent?: Event,
 ): Promise<Entry | undefined> {
-  const event = xTemplate(post, post.author, parent);
+  const social = 'source' in post;
+  const key = (social ? post.source : 'x') + ':' + post.id;
+  const event = social ? socialTemplate(post) : xTemplate(post, post.author, parent);
   const urls = new Map<string, string>();
-  for (const source of xImageURLs(post.text)) {
-    const saved = await db.get('xMedia', source);
-    if (!saved?.hash) return;
-    const file = await db.get('mediaFiles', saved.hash);
-    const publicUrls = servers
-      .filter(publicMediaURL)
+  const publicServers = servers.filter(publicMediaURL);
+  const videos = new Set(post.videos);
+  for (const source of new Set([...(social ? [] : xImageURLs(post.text)), ...videos])) {
+    const video = videos.has(source);
+    const ref = video ? await db.get('mediaRefs', [key, source]) : undefined;
+    if (video && ref?.status === 'unavailable' && !ref.retryAt) continue;
+    const saved = video ? undefined : await db.get('xMedia', source);
+    const hash = ref?.sha256 ?? saved?.hash;
+    if (!hash) return;
+    const file = await db.get('mediaFiles', hash);
+    const publicUrls = publicServers
       .map(
-        (server) => file?.copyUrls?.[server] ?? (saved.server === server ? saved.url : undefined),
+        (server) => file?.copyUrls?.[server] ?? (saved?.server === server ? saved.url : undefined),
       )
-      .filter((url): url is string => !!url && publicImageURL(url));
-    const [url, ...mirrors] = [...new Set(publicUrls)];
+      .filter((url): url is string => !!url && publicCopyURL(url));
+    const [url = video && !publicServers.length ? source : undefined, ...mirrors] = [...new Set(publicUrls)];
     if (!url) return;
     urls.set(source, url);
-    event.tags.push([
+    const metadata = [
       'imeta',
       'url ' + url,
-      'x ' + saved.hash,
+      'x ' + hash,
+      ...(video && file ? ['m ' + file.mime] : []),
       ...mirrors.map((mirror) => 'fallback ' + mirror),
-    ]);
+    ];
+    const index = event.tags.findIndex(tag => tag[0] === 'imeta' && tag[1] === 'url ' + source);
+    if (index >= 0) event.tags[index] = metadata;
+    else event.tags.push(metadata);
   }
   if (urls.size) {
     event.content = event.content.replace(linkPattern, (token) => {
-      const link = trimLink(token);
+      const link = urls.has(token) ? token : trimLink(token);
       return urls.has(link) ? urls.get(link)! + token.slice(link.length) : token;
     });
   }
   return {
     event: finalizeEvent(applyQuotes(event, links, owner), secret),
-    source: 'x:' + post.id,
+    source: key,
     posters: post.posters?.map((url) => urls.get(url) ?? url),
   };
 }

@@ -6,3 +6,8 @@ export function isMetaMedia(value: string) {
       /(?:^|\.)(?:cdninstagram\.com|fbcdn\.net)$/.test(url.hostname);
   } catch { return false; }
 }
+
+export function directMetaVideo(value: unknown): string | undefined {
+  if (typeof value === 'string' && isMetaMedia(value) && !/\.(?:m3u8|mpd)$/i.test(new URL(value).pathname))
+    return value;
+}

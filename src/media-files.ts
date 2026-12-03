@@ -61,9 +61,9 @@ export async function download(
   });
   const mime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
   const reader = response.body?.getReader();
-  if (!reader) throw Error('Empty response.');
   try {
-    if (!response.ok || response.status === 206) throw Error('HTTP ' + response.status);
+    if (!response.ok || response.status === 206) throw new DownloadHTTPError(response.status);
+    if (!reader) throw Error('Empty response.');
     if (!expected && /^(text\/html|application\/xhtml\+xml)$/.test(mime ?? ''))
       throw Error('Source returned a web page.');
     const limitMessage = 'Exceeds the ' + maxBytes / 1048576 + ' MiB file limit.';
@@ -87,7 +87,15 @@ export async function download(
     if (expected && hash !== expected) throw Error('SHA-256 mismatch.');
     return { bytes, hash, mime };
   } finally {
-    await reader.cancel().catch(() => {});
+    await reader?.cancel().catch(() => {});
+  }
+}
+
+class DownloadHTTPError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super('HTTP ' + status);
+    this.status = status;
   }
 }
 
@@ -97,6 +105,7 @@ async function fetchAttachment(
 ) {
   const tried = new Set();
   let failure = 'No download location for this hash.';
+  let cause: unknown;
   async function trySources(urls: string[]) {
     for (const url of urls) {
       const source = httpsURL(url) ?? (URL.canParse(url) && servers?.includes(new URL(url).origin) && isLoopback(new URL(url)) ? new URL(url) : undefined);
@@ -112,6 +121,7 @@ async function fetchAttachment(
         );
       } catch (error) {
         signal?.throwIfAborted();
+        cause = error;
         failure = new URL(url).host + ' — ' + errorMessage(error);
       }
     }
@@ -128,7 +138,7 @@ async function fetchAttachment(
     const mirrored = await trySources(hashed(await resolveServers()));
     if (mirrored) return mirrored;
   }
-  throw Error(failure);
+  throw Error(failure, { cause });
 }
 
 export async function storeDownloadedFile(
@@ -177,21 +187,33 @@ async function saveReference(
   options: DownloadOptions,
 ) {
   if (ref.invalidHash) throw Error('Conflicting or invalid SHA-256 metadata.');
-  let hash = ref.expected;
-  if (!hash) {
-    const matches = await db.getAllFromIndex('mediaRefs', 'url', ref.url);
-    hash = matches.find((row) => row.sha256)?.sha256;
-  }
-  if (!hash || !(await db.getKey('mediaFiles', hash))) {
+  const matches = await db.getAllFromIndex('mediaRefs', 'url', ref.url);
+  const video = matches.some(row => row.videoCapture);
+  let hash = ref.expected || matches.find(row => row.sha256)?.sha256;
+  const cached = hash && await db.get('mediaFiles', hash);
+  if (!cached || (video && !cached.mime.startsWith('video/'))) {
     const result = await fetchAttachment(ref, options);
+    if (video) {
+      const { bytes, mime } = result;
+      if ((!mime || mime === 'application/octet-stream') && bytes.length >= 12 &&
+          String.fromCharCode(...bytes.subarray(4, 8)) === 'ftyp') result.mime = 'video/mp4';
+      if (!bytes.length || !/^video\/(?:mp4|webm|quicktime|ogg)$/.test(result.mime ?? ''))
+        throw Error('The video source did not return a supported video file.');
+    }
     hash = result.hash;
-    await storeDownloadedFile(db, blocks, { ...result, mime: result.mime || ref.mime });
+    const stored = await storeDownloadedFile(db, blocks, { ...result, mime: result.mime || ref.mime });
+    if (video && result.mime && stored.mime !== result.mime) {
+      const tx = db.transaction('mediaFiles', 'readwrite');
+      const current = await tx.store.get(hash);
+      if (current) await tx.store.put({ ...current, mime: result.mime });
+      await tx.done;
+    }
   }
   if (!hash) throw Error('Missing media digest.');
   const tx = db.transaction('mediaRefs', 'readwrite');
   for (const same of await tx.store.index('url').getAll(ref.url)) {
     if (same.invalidHash || (same.expected && same.expected !== hash)) continue;
-    await tx.store.put({ ...same, error: undefined, sha256: hash,
+    await tx.store.put({ ...same, error: undefined, retryAt: undefined, sha256: hash,
       status: same.poster ? 'poster only' : 'saved' });
   }
   await tx.done;
@@ -227,7 +249,15 @@ export async function backupMedia(
         });
       } catch (error) {
         signal?.throwIfAborted();
-        await db.put('mediaRefs', { ...ref, status: 'unavailable', error: errorMessage(error) });
+        const cause = error instanceof Error ? error.cause : undefined;
+        const retryable = cause instanceof TypeError || (cause instanceof DOMException && cause.name === 'TimeoutError') ||
+          (cause instanceof DownloadHTTPError && (cause.status === 408 || cause.status === 429 || cause.status >= 500));
+        // The source may have been reverified or made private during the download.
+        const tx = db.transaction('mediaRefs', 'readwrite');
+        const current = await tx.store.get([ref.eventId, ref.url]);
+        if (current && !current.sha256) await tx.store.put({ ...current, status: 'unavailable', error: errorMessage(error),
+          retryAt: current.videoCapture && retryable ? Date.now() + 300000 : undefined });
+        await tx.done;
         unavailable++;
       }
       done++;

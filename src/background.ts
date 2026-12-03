@@ -43,16 +43,17 @@ import { relaySource, RateLimitAwarePool, RelayRateLimitError, retryRelayOutbox 
 import { createUploadAuth } from 'nostr-tools/nipb7';
 import { DEFAULT_BLOSSOM_SERVER, blossomOrigin, mediaServers, publicMediaURL } from './media-refs.ts';
 import { DEFAULT_MEDIA_MIB, accountFetch, backupMedia } from './media-files.ts';
-import { captureNetwork, captureSites, socialProfile, socialSettings, socialTemplate, canDeliverCapture, validateSocialPost } from './social.ts';
+import { captureNetwork, captureSites, socialProfile, socialSettings, canDeliverCapture, validateSocialPost } from './social.ts';
 import { siteIcon, siteState, type PageReport, type TabReport } from './site-status.ts';
 import { instagramPermalink } from './instagram.ts';
-import { applyQuotes, ownOriginal, quoteTargets, replyTarget, resolveQuotes, targetKey } from './quotes.ts';
+import { ownOriginal, quoteTargets, replyTarget, resolveQuotes, targetKey } from './quotes.ts';
 import { readQuoteOriginal, verifySocialCapture } from './quote-originals.ts';
 import { readPublicXOriginal, readPublicXProfile } from './x-audience.ts';
 import { shareableMediaHashes } from './legacy-x.ts';
 import { identity, hex, unhex, handlePattern, isOwnEvent, parseRelayKinds, relayKindScope, relayList, xTemplate } from './model.ts';
 import { deliverBlossom, queueBlossom } from './blossom-sync.ts';
-import { xImageURLs, readyXEntry, cacheXImage } from './x-media.ts';
+import { xImageURLs, readyCaptureEntry, cacheXImage } from './capture-media.ts';
+import { activeVideoRefs } from './capture-videos.ts';
 import { findCrossposts } from './x-matches.ts';
 import { followingHandle, profileHandle, xPermalink } from './x.ts';
 import { readProfile } from './profile.ts';
@@ -131,6 +132,7 @@ async function signDrafts(db: Archive) {
   if (!key || getPublicKey(unhex(key)) !== conf.pubkey) return;
   const archive = new ArchiveEventBus(db, conf.pubkey, conf.relays);
   const secret = unhex(key);
+  let published = false;
   let pending = (await db.getAll('drafts')).filter((post) => {
     const account = 'source' in post ? conf.social?.[post.source] : conf;
     return post.visibility === 'public' && account?.capture && account.handle === post.author;
@@ -158,13 +160,8 @@ async function signDrafts(db: Archive) {
           waiting.push(post);
           continue;
         }
-        if ('source' in post) {
-          entries.push({
-            event: finalizeEvent(applyQuotes(socialTemplate(post), links, conf.pubkey), secret),
-            source: post.source + ':' + post.id,
-            posters: post.posters,
-          });
-        } else {
+        let parent;
+        if (!('source' in post)) {
           const match = matches.get(post.id);
           if (match) {
             const tx = db.transaction(['sources', 'drafts', 'xMatches'], 'readwrite'),
@@ -178,23 +175,25 @@ async function signDrafts(db: Archive) {
           }
           // A reply to your own post waits for that post's signed copy and then replies to it on Nostr.
           const reply = replyTarget(post, conf);
-          const parent = reply && (await ownOriginal(db, reply, conf.pubkey));
+          parent = reply && (await ownOriginal(db, reply, conf.pubkey));
           if (reply && !(parent?.kind === 1 || parent?.kind === 1111)) {
             waiting.push(post);
             continue;
           }
-          const entry = await readyXEntry(db, post, mediaServers(conf), secret, links, conf.pubkey, parent);
-          if (entry) entries.push(entry);
         }
+        const entry = await readyCaptureEntry(db, post, mediaServers(conf), secret, links, conf.pubkey, parent);
+        if (entry) entries.push(entry);
       }
       if (entries.length) {
         await archive.publishBatch(entries);
+        published = true;
         committed += entries.length;
       }
     }
     if (!committed) break;
     pending = waiting;
   }
+  return published;
 }
 
 let quoteJob: Promise<void> | undefined,
@@ -294,7 +293,7 @@ async function fetchMissingOriginals(signal: AbortSignal) {
   }
 }
 
-// Network I/O for images never holds the local writer or a relay pass.
+// Media transfers never hold the local writer or a relay pass.
 let mediaJob: Promise<void> | undefined,
   mediaController: AbortController | undefined,
   mediaAgain = false;
@@ -306,9 +305,9 @@ function kickMedia() {
   }
   const controller = new AbortController();
   mediaController = controller;
-  mediaJob = processImages(controller.signal)
+  mediaJob = processMedia(controller.signal)
     .catch((error) => {
-      if (!controller.signal.aborted) console.error('X image backup:', errorMessage(error));
+      if (!controller.signal.aborted) console.error('Media backup:', errorMessage(error));
     })
     .finally(() => {
       mediaJob = undefined;
@@ -319,23 +318,32 @@ function kickMedia() {
       }
     });
 }
-async function processImages(signal: AbortSignal) {
+async function processMedia(signal: AbortSignal) {
   const conf = await settings();
   if (!conf.pubkey || !(await sessionKey())) return;
   const servers = mediaServers(conf);
   const db = await openArchive(conf.archiveName);
   try {
-    if (conf.social?.instagram?.capture || conf.social?.facebook?.capture) {
+    const videos = await activeVideoRefs(db, conf, await db.getAll('mediaRefs'));
+    const videoUrls = new Set(videos.map(ref => ref.url));
+    if (videos.length || conf.social?.instagram?.capture || conf.social?.facebook?.capture) {
       await navigator.locks.request('nostr-backup-media', { ifAvailable: true }, async lock => {
         if (!lock) return;
         await backupMedia(db, {
           signal, fetcher: accountFetch(signal), maxMiB: conf.mediaMiB,
-          include: ref => ref.status === 'pending' &&
-            ((!!conf.social?.instagram?.capture && ref.eventId.startsWith('instagram:')) ||
-             (!!conf.social?.facebook?.capture && ref.eventId.startsWith('facebook:'))),
+          include: ref => ref.videoCapture
+            ? videoUrls.has(ref.url) && (ref.status === 'pending' || (ref.retryAt ?? Infinity) <= Date.now())
+            : ref.status === 'pending' && ((!!conf.social?.instagram?.capture && ref.eventId.startsWith('instagram:')) ||
+                (!!conf.social?.facebook?.capture && ref.eventId.startsWith('facebook:'))),
         });
       });
     }
+    const videoHashes = new Set<string>();
+    for (const ref of videos) {
+      const hash = ref.sha256 ?? (await db.get('mediaRefs', [ref.eventId, ref.url]))?.sha256;
+      if (hash) videoHashes.add(hash);
+    }
+    await queueBlossom(db, videoHashes, servers, false, true);
     const drafts = conf.capture ? (await db.getAll('drafts')).filter(post =>
       !('source' in post) && post.visibility === 'public' && post.author === conf.handle) : [];
     const sources = new Set(drafts.flatMap(post => xImageURLs(post.text)));
@@ -348,6 +356,7 @@ async function processImages(signal: AbortSignal) {
     await queueBlossom(db, queuedImages, servers, false);
     await deliverBlossom(db, servers, {
       captureHandle: conf.capture ? conf.handle : undefined,
+      settings: conf,
       signal, fetcher: accountFetch(signal),
       async authorize(hash, server) {
         const current = await settings(), key = await sessionKey();
@@ -359,12 +368,13 @@ async function processImages(signal: AbortSignal) {
         });
       },
       async onCopy(hash, server, url) {
-        if (!queuedImages.has(hash) || !publicMediaURL(server) || !publicMediaURL(url)) return;
+        if ((!queuedImages.has(hash) && !videoHashes.has(hash)) || !publicMediaURL(server) || !publicMediaURL(url)) return;
         signal.throwIfAborted();
-        await write(() => signDrafts(db));
-        void kick();
+        if (await write(() => signDrafts(db))) void kick();
       },
     });
+    // A source can be unavailable or the user may have selected only local mirrors.
+    if (!changing && !signal.aborted && videos.length && await write(() => signDrafts(db))) void kick();
   } finally {
     db.close();
   }
@@ -906,7 +916,8 @@ async function configure(msg: Message<'settings'>) {
   const mediaMiB = Number(msg.mediaMiB ?? prev.mediaMiB ?? DEFAULT_MEDIA_MIB);
   if (!Number.isSafeInteger(mediaMiB) || mediaMiB < 1 || mediaMiB > 1024)
     throw Error('Choose a media file limit between 1 and 1024 MiB.');
-  if (JSON.stringify(mediaServers(prev)) !== JSON.stringify(blossomServers) || prev.handle !== handle || !msg.capture || prev.mediaMiB !== mediaMiB)
+  if (JSON.stringify(mediaServers(prev)) !== JSON.stringify(blossomServers) || prev.handle !== handle ||
+      prev.capture !== !!msg.capture || JSON.stringify(prev.social) !== JSON.stringify(social) || prev.mediaMiB !== mediaMiB)
     mediaController?.abort();
   if (prev.handle && prev.handle !== handle) {
     const db = await openArchive(prev.archiveName);
@@ -1473,7 +1484,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         const pending = (await db.getAll('outbox')).filter(
           (row) => conf.relays.includes(row.relay) && canDeliverCapture(row, conf) && !heldIds.has(row.id),
         );
-        const stats = db.transaction(['sources', 'drafts', 'xMatches', 'xMedia', 'localCaptures', 'heldEvents']);
+        const stats = db.transaction(['sources', 'drafts', 'xMatches', 'xMedia', 'mediaRefs', 'localCaptures', 'heldEvents']);
         const local = stats.objectStore('localCaptures');
         const prefix = (name: string) => IDBKeyRange.bound(name + ':', name + ';', false, true);
         const [instagram, facebook, localX, held] = await Promise.all([
@@ -1488,18 +1499,18 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         ]);
         const drafts = draftPosts.length;
         const xDrafts = draftPosts.filter(post => !('source' in post));
-        const imagePosts = xDrafts
-          .map((post) => xImageURLs(post.text))
-          .filter((urls) => urls.length);
-        const imageUrls = [...new Set(imagePosts.flat())];
+        const mediaPosts = xDrafts.filter(post => post.videos?.length || xImageURLs(post.text).length);
+        const imageUrls = [...new Set(mediaPosts.flatMap(post => xImageURLs(post.text)))];
+        const videoRefs = await Promise.all(mediaPosts.flatMap(post =>
+          (post.videos ?? []).map(url => stats.objectStore('mediaRefs').get(['x:' + post.id, url]))));
         const receipts = await Promise.all(
           imageUrls.map((url) => stats.objectStore('xMedia').get(url)),
         );
-        const pendingImages = new Set(receipts.map(row => row?.hash).filter(Boolean));
-        const uploads = pendingImages.size ? await db.getAll('blossomOutbox') : [];
-        const mediaError = receipts.find(row => row?.error)?.error ??
-          uploads.find(row => pendingImages.has(row.hash) && mediaServers(conf).includes(row.server) && row.error)?.error ??
-          (imagePosts.length && !mediaServers(conf).some(publicMediaURL) ? 'Set a public media backup server for shareable image links.' : undefined);
+        const hashes = new Set([...receipts.map(row => row?.hash), ...videoRefs.map(ref => ref?.sha256)].filter(Boolean));
+        const uploads = hashes.size ? await db.getAll('blossomOutbox') : [];
+        const mediaError = [...receipts, ...videoRefs].find(row => row?.error)?.error ??
+          uploads.find(row => hashes.has(row.hash) && mediaServers(conf).includes(row.server) && row.error)?.error ??
+          (imageUrls.length && !mediaServers(conf).some(publicMediaURL) ? 'Set a public media backup server for shareable image links.' : undefined);
         const queued = new Map<string, number>();
         for (const row of pending) queued.set(row.relay, (queued.get(row.relay) ?? 0) + 1);
         const connections = pool.listConnectionStatus();
@@ -1537,8 +1548,8 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
           drafts,
           social: { instagram: { saved: instagram[0], signed: instagram[1] }, facebook: { saved: facebook[0], signed: facebook[1] } },
           localX: localX + held.filter(source => source.startsWith('x:')).length,
-          x: { captured: mapped + xDrafts.length + localX, signed: mapped - matched, matched, drafts: xDrafts.length - imagePosts.length,
-            ...(imagePosts.length ? {media: imagePosts.length, mediaError} : {}) },
+          x: { captured: mapped + xDrafts.length + localX, signed: mapped - matched, matched, drafts: xDrafts.length - mediaPosts.length,
+            ...(mediaPosts.length ? {media: mediaPosts.length, mediaError} : {}) },
           pending: new Set(pending.map((row) => row.id)).size,
           relays,
           running: !!running,
@@ -1697,7 +1708,13 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       }
       case 'syncBlossom': {
         if (!(await sessionKey())) throw Error('Sign in with your secret key to sync media.');
-        const count = await queueBlossom(db, await shareableMediaHashes(db), mediaServers(conf), true);
+        const refs = await db.getAll('mediaRefs');
+        const signed = await shareableMediaHashes(db, refs);
+        const videos = new Set<string>();
+        for (const ref of await activeVideoRefs(db, conf, refs))
+          if (ref.sha256 && !signed.has(ref.sha256)) videos.add(ref.sha256);
+        const servers = mediaServers(conf);
+        const count = await queueBlossom(db, signed, servers, true) + await queueBlossom(db, videos, servers, true, true);
         kickMedia();
         return count;
       }

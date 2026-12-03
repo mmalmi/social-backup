@@ -8,6 +8,7 @@
   import { accountFetch, backupMedia, openMediaBlocks, readMediaFile } from '../media-files.ts';
   import { httpsURL, mediaServers } from '../media-refs.ts';
   import { shareableMediaHashes } from '../legacy-x.ts';
+  import { activeVideoRefs } from '../capture-videos.ts';
   import { accountRecord } from '../account-storage.ts';
   import { api, downloadBlob, notice, send } from '../ui.ts';
   import { page } from './page.svelte.ts';
@@ -63,6 +64,7 @@
         tx.objectStore('blossomOutbox').getAll(),
       ]);
       const shareable = await shareableMediaHashes(db, refs);
+      for (const ref of await activeVideoRefs(db, current, refs)) if (ref.sha256) shareable.add(ref.sha256);
       if (conf?.pubkey === current.pubkey) snapshot = { files, refs, shareable, deliveries };
     } finally {
       db.close();
@@ -70,6 +72,7 @@
   }
 
   const pending = $derived(snapshot.refs.filter((r) => !r.sha256).length);
+  const filesByHash = $derived(new Map(snapshot.files.map(file => [file.sha256, file])));
   const servers = $derived(conf ? mediaServers(conf) : []);
   const serverRows = $derived(
     servers.map((server) => {
@@ -245,12 +248,19 @@
   <ul id="mediaList">
     {#each snapshot.refs.slice(0, visibleRows) as ref, i (i)}
       {@const origin = !ref.sha256 ? accessOrigin(ref) : undefined}
+      {@const file = ref.sha256 ? filesByHash.get(ref.sha256) : undefined}
+      {@const copies = file?.mime.startsWith('video/') ? new Set(servers.flatMap(server => file.copyUrls?.[server] ?? [])) : []}
       <li>
         {(ref.status === 'poster only' ? 'Video preview only' : ref.status) + (ref.error ? ' · ' + ref.error : '')}<small
           >{ref.url}</small
         >
         {#if ref.sha256}
-          <button class="secondary" onclick={run(() => downloadLocal(ref.sha256!))}>Download file</button>
+          <div class="mediaActions">
+            <button class="secondary" onclick={run(() => downloadLocal(ref.sha256!))}>Download file</button>
+            {#each copies as copy}
+              <a href={copy} target="_blank" rel="noopener noreferrer">Open video on {new URL(copy).host}</a>
+            {/each}
+          </div>
         {:else if origin}
           <button
             class="secondary"

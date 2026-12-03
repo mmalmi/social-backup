@@ -507,14 +507,16 @@ ul:empty {
 /* Website request review */
 .approve main {
   max-width: 520px;
-  padding-top: 28px;
+  padding: 18px 20px;
 }
 .approve h1 {
   font-size: 1.35rem;
   margin-bottom: 4px;
 }
 .approve #origin {
-  font-weight: 600;
+  font-size: 0.92rem;
+}
+.approve #origin strong {
   color: var(--ink);
 }
 .approve #postPreview {
@@ -529,7 +531,7 @@ ul:empty {
   margin: 12px 0;
 }
 .approve #event {
-  max-height: 24vh;
+  max-height: 20vh;
 }
 .approve summary {
   cursor: pointer;
@@ -538,7 +540,31 @@ ul:empty {
 }
 .approve .actions {
   justify-content: flex-end;
-  margin-top: 18px;
+}
+.rememberChoices {
+  padding: 12px 16px;
+}
+.rememberChoices h2 {
+  margin-bottom: 4px;
+  font-size: 1rem;
+}
+.permissionChoice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 0;
+  font-size: 0.92rem;
+}
+.permissionChoice + .permissionChoice {
+  border-top: 1px solid var(--line);
+}
+.permissionChoice button {
+  padding: 5px 12px;
+}
+.rememberChoices .hint {
+  margin: 6px 0 0;
+  font-size: 0.82rem;
 }
 
 /* Backup page */
@@ -730,6 +756,12 @@ ul:empty {
 #mediaList button {
   padding: 4px 10px;
   margin-top: 4px;
+}
+.mediaActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
 }
 #mediaProgress:empty,
 #notice:empty {

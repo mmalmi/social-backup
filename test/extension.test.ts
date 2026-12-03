@@ -26,7 +26,7 @@ import { Reconciliation } from 'nostr-pubsub-reconcile';
 import { relayRetryDeadline as retryDeadline } from 'nostr-pubsub';
 import { build } from 'esbuild';
 import { svelte } from '../scripts/svelte.ts';
-import { Window } from 'happy-dom';
+import { Window, type HTMLButtonElement } from 'happy-dom';
 import { publicProfileHTML, publicTweetHTML } from './fixtures.ts';
 import { DEFAULT_RELAYS } from '../src/default-relays.ts';
 import { syncedAt } from '../src/relay-summary.ts';
@@ -786,20 +786,20 @@ test('signer binds public-key access and approvals to the authorized website', a
   assert.equal((await req('signEvent', { ...event, kind: 0 })).ok, false);
   assert.equal(winURL, undefined);
 
-  // A whole-site signing decision replaces signing rules only. Test both choices.
-  for (const allow of [true, false]) {
+  // Only an explicit all-operations choice also replaces the separate login rule.
+  for (const [scope, allow] of [['signing', true], ['signing', false], ['site', true], ['site', false]] as const) {
     winURL = undefined;
     const login = req('getPublicKey');
     await until(() => !!winURL);
     const loginPrompt = approvalScreen();
-    await success('approval', { id: loginPrompt.url.split('#')[1], decision: false, scope: 'kind' }, loginPrompt);
-    assert.equal((await login).ok, false);
+    await success('approval', { id: loginPrompt.url.split('#')[1], decision: !allow, scope: 'kind' }, loginPrompt);
+    assert.equal((await login).ok, !allow);
 
     winURL = undefined;
     const sign = req('signEvent', event);
     await until(() => !!winURL);
     const signPrompt = approvalScreen();
-    await success('approval', { id: signPrompt.url.split('#')[1], decision: allow, scope: 'signing' }, signPrompt);
+    await success('approval', { id: signPrompt.url.split('#')[1], decision: allow, scope }, signPrompt);
     assert.equal((await sign).ok, allow);
     winURL = undefined;
     for (const kind of [0, 1, 3, 5, 7, 10002, 65535]) {
@@ -807,14 +807,16 @@ test('signer binds public-key access and approvals to the authorized website', a
       assert.equal(result.ok, allow);
       if (allow) assert.ok(result.ok && typeof result.value === 'object' && verifyEvent(result.value));
     }
-    assert.equal((await req('getPublicKey')).ok, false);
+    const loginAllowed = scope === 'site' ? allow : !allow;
+    assert.equal((await req('getPublicKey')).ok, loginAllowed);
     assert.equal(winURL, undefined);
     assert.deepEqual((await success('listPermissions', { account: pubkey })).map(r => [r.label, r.allow]),
-      [['all signing requests', allow], ['login', false]]);
+      [['all signing requests', allow], ['login', loginAllowed]]);
     assert.equal(await permissionDecision(pubkey, 'https://other.example', 7), undefined);
     assert.equal(await permissionDecision('other-account', origin, 7), undefined);
     await success('forgetPermissions', { account: pubkey, origin });
     assert.equal(await permissionDecision(pubkey, origin, 7), undefined);
+    await api.storage.session.set({ 'grant-8': { token, origin } });
   }
   winURL = undefined;
   const cancelled = req('signEvent', event);
@@ -859,11 +861,11 @@ test('the extension injects window.nostr and the page signs a login event throug
   const loginRequest = site.eval('window.nostr.getPublicKey()');
   await until(() => !!winURL);
   const loginReview = await extensionPage(t, 'approve', undefined, approvalScreen().url);
-  await until(() => !pageElements(loginReview)('allow').disabled);
-  assert.equal(pageElements(loginReview)('allow').textContent, 'Share user ID');
-  const loginScope = loginReview.document.querySelector('select')!;
-  assert.deepEqual(Array.from(loginScope.options, option => option.value), ['once', 'kind']);
-  pageElements(loginReview)('allow').click();
+  const trustSite = 'button[aria-label="Always allow all operations"]';
+  await until(() => !!loginReview.document.querySelector(trustSite));
+  assert.equal(loginReview.document.querySelector('select'), null);
+  assert.ok(loginReview.document.querySelector('button[aria-label="Always allow logins"]'));
+  loginReview.document.querySelector<HTMLButtonElement>(trustSite)!.click();
   assert.equal(await loginRequest, pubkey);
   const login = {
     kind: 27235,
@@ -875,22 +877,22 @@ test('the extension injects window.nostr and the page signs a login event throug
     content: '',
   };
   winURL = undefined;
+  const trustedEvent = await site.eval('window.nostr.signEvent(' + JSON.stringify(login) + ')');
+  assert.ok(verifyEvent(structuredClone(trustedEvent)));
+  assert.equal(winURL, undefined);
+  await success('forgetPermissions', { account: pubkey, origin });
   const pending: Promise<NostrEvent> = site.eval(
     'window.nostr.signEvent(' + JSON.stringify(login) + ')',
   );
   await until(() => !!winURL);
   const review = await extensionPage(t, 'approve', undefined, approvalScreen().url);
-  await until(() => !pageElements(review)('allow').disabled);
+  await until(() => !!review.document.querySelector(trustSite));
   assert.ok(pageElements(review)('origin').textContent.includes(origin));
   assert.deepEqual(JSON.parse(pageElements(review)('event').textContent), login);
-  const signingScope = review.document.querySelector('select')!;
-  assert.equal(signingScope.value, 'once');
-  assert.deepEqual(Array.from(signingScope.options, option => option.value), ['once', 'kind', 'signing']);
-  signingScope.value = 'signing';
-  signingScope.dispatchEvent(new review.Event('change', { bubbles: true }));
-  await until(() => pageElements(review)('allow').textContent === 'Always allow');
-  assert.match(pageElements(review)('scopeHint').textContent, /deletions/);
-  pageElements(review)('allow').click();
+  assert.equal(review.document.querySelector('select'), null);
+  assert.equal(pageElements(review)('allow').textContent, 'Allow once');
+  assert.ok(review.document.querySelector('button[aria-label="Always allow website sign-ins"]'));
+  review.document.querySelector<HTMLButtonElement>('button[aria-label="Always allow all signatures"]')!.click();
   const signed = await pending;
   assert.equal(signed.pubkey, pubkey);
   assert.deepEqual(
@@ -2800,6 +2802,109 @@ test('X images are archived locally, retried on the selected Blossom server and 
     db.close();
     await success('logout', { pubkey: owner });
   }
+});
+
+test('verified video bytes reach Blossom, new posts use its URL, and an old signed post keeps its ID', async t => {
+  const secret = generateSecretKey(), owner = getPublicKey(secret);
+  const target = 'wss://public-video.example/', relay = fixtureRelay(target);
+  const server = 'https://video-backup.example';
+  const bytes = new Uint8Array(await readFile('test/fixtures/clip.mp4'));
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  const copy = 'https://cdn.video-backup.example/' + hash + '.mp4';
+  const source = 'https://video.twimg.com/ext_tw_video/42/clip.mp4?tag=1';
+  const metaSource = 'https://scontent.xx.fbcdn.net/v/clip?token=verified';
+  const facebook = 'https://www.facebook.com/alice';
+  const fb = { ...x, url: facebook, tab: { id: 2, url: facebook } };
+  const instagram = 'https://www.instagram.com/alice/';
+  const ig = { ...x, url: instagram, tab: { id: 3, url: instagram } };
+  const reel = 'https://www.instagram.com/reel/Clip401/';
+  const requests: string[] = [];
+  let uploads = 0;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.startsWith('https://x.com/alice/status/')) {
+      const id = url.split('/').pop()!;
+      const variants = [{ url: source, bitrate: 3000 }, { url: 'https://video.twimg.com/stream.m3u8' }];
+      const html = publicTweetHTML('alice', id, 'Video ' + id, 1700000000, [
+        { type: 'video', expanded_url: url + '/video/1', video_info: { variants } },
+      ]);
+      const page = new Response(html, { headers: { 'Content-Type': 'text/html' } });
+      Object.defineProperty(page, 'url', { value: url });
+      return page;
+    }
+    if (url.startsWith('https://www.facebook.com/plugins/post.php?')) {
+      const page = await publicFacebookFixture(facebook + '/posts/400', 'Facebook clip').text();
+      return new Response(page.replace('</abbr></a>', '</abbr></a><video src="' + metaSource + '"></video>'),
+        { headers: { 'Content-Type': 'text/html' } });
+    }
+    if (url === reel || url === reel + 'embed/captioned/') {
+      const graph = { __typename: 'GraphVideo', shortcode: 'Clip401', owner: { username: 'alice' }, is_video: true,
+        video_url: metaSource, edge_media_to_caption: { edges: [{ node: { text: 'Instagram clip' } }] } };
+      const html = url === reel ? '<link rel="canonical" href="' + reel + '"><meta property="og:url" content="' + reel +
+        '"><meta property="og:type" content="article"><meta property="article:published_time" content="2020-09-13T12:26:42Z">' :
+        '<div class="Embed" data-permalink="' + reel + '" data-media-type="GraphVideo"><div class="Header">' +
+        '<a class="Username" href="' + instagram + '">alice</a></div></div><script>PolarisEmbedSimple.init(' +
+        JSON.stringify({ contextJSON: JSON.stringify({ gql_data: { shortcode_media: graph } }) }) + ')</script>';
+      const page = new Response(html, { headers: { 'Content-Type': 'text/html' } });
+      Object.defineProperty(page, 'url', { value: url });
+      return page;
+    }
+    if (url === source || url === metaSource) {
+      assert.equal(init.credentials, 'omit');
+      assert.equal(init.referrerPolicy, 'no-referrer');
+      return new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } });
+    }
+    assert.equal(url, server + '/upload');
+    assert.equal(init.method, 'PUT');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('content-type'), 'video/mp4');
+    assert.equal(headers.get('x-sha-256'), hash);
+    assert.deepEqual(init.body, bytes);
+    const auth = JSON.parse(Buffer.from(headers.get('authorization')!.slice(6), 'base64').toString());
+    assert.ok(verifyEvent(auth) && auth.pubkey === owner);
+    assert.ok(auth.tags.some(tag => tag[0] === 'x' && tag[1] === hash));
+    uploads++;
+    return Response.json({ url: copy, sha256: hash, size: bytes.length });
+  });
+  await success('login', { key: nsecEncode(secret) });
+  const db = await openArchive('nostr-backup-' + owner);
+  try {
+    await success('settings', { pubkey: owner, handle: 'alice', capture: true, relays: target, relaySync: false,
+      blossomServer: server, social: { facebook: { handle: 'alice', capture: true }, instagram: { handle: 'alice', capture: true } } });
+    const old = finalizeEvent({ kind: 1, created_at: 1700000000, tags: [], content: 'https://x.com/alice/status/398' }, secret);
+    await append(db, [{ event: old, source: 'x:398' }], owner);
+    const post = { author: 'alice', time: 1700000000, text: 'Mounted caption' };
+    await success('capture', { posts: [{ ...post, id: '398' }] }, x);
+    await until(async () => (await db.get('mediaFiles', hash))?.copyUrls?.[server] === copy);
+    assert.equal(await db.get('sources', 'x:398'), old.id);
+    assert.equal((await db.get('events', old.id))?.content, old.content);
+    assert.equal(await db.count('events'), 1);
+    assert.equal(relay.sent.length, 0);
+
+    await success('capture', { posts: [{ ...post, id: '399' }] }, x);
+    const fbPost = { ...post, source: 'facebook', id: '400', url: facebook + '/posts/400', visibility: 'public' };
+    await success('capture', { posts: [fbPost] }, fb);
+    const igPost = { ...post, source: 'instagram', id: 'Clip401', url: reel, visibility: 'public' };
+    await success('capture', { posts: [igPost] }, ig);
+    await until(() => relay.sent.length === 3);
+    for (const [key, caption] of [['x:399', 'Video 399'], ['facebook:400', 'Facebook clip'], ['instagram:Clip401', 'Instagram clip']]) {
+      const id = await db.get('sources', key);
+      const signed = await db.get('events', id!);
+      assert.ok(signed && verifyEvent(signed));
+      assert.equal(signed.content, caption + '\n\n' + copy);
+      assert.deepEqual(signed.tags.filter(tag => tag[0] === 'imeta'), [['imeta', 'url ' + copy, 'x ' + hash, 'm video/mp4']]);
+      assert.equal((await db.get('mediaRefs', [id!, copy]))?.status, 'saved');
+    }
+    assert.equal(uploads, 1);
+    assert.equal(requests.filter(url => url === source).length, 1);
+    assert.equal(requests.filter(url => url === metaSource).length, 1);
+    const page = await archivePage(t, installPageStorage);
+    page.location.hash = '#media';
+    page.dispatchEvent(new page.Event('hashchange'));
+    await until(() => page.document.querySelector('#mediaList a')?.getAttribute('href') === copy);
+    assert.match(page.document.querySelector('#mediaList a')!.textContent, /Open video on cdn\.video-backup\.example/);
+  } finally { db.close(); await success('logout', { pubkey: owner }); }
 });
 
 test('post backup is on by default for every platform and waits for a username', async () => {

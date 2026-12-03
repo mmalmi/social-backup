@@ -46,15 +46,17 @@ export async function permissionDecision(owner: string, origin: string, kind: nu
   } finally { db.close(); }
 }
 
-export async function savePermission(owner: string, origin: string, kind: number, allow = true) {
+export async function savePermission(owner: string, origin: string, target: number | 'site', allow = true) {
   const db = await open();
   try {
     const tx = db.transaction('permissions', 'readwrite');
+    const kind = target === 'site' ? ALL_SIGNING : target;
     if (kind === ALL_SIGNING) {
       const signingKinds = IDBKeyRange.bound([owner, origin, 0], [owner, origin, 65535]);
       await tx.store.delete(signingKinds);
     }
     await tx.store.put(allow, [owner, origin, kind]);
+    if (target === 'site') await tx.store.put(allow, [owner, origin, LOGIN]);
     await tx.done;
   } finally { db.close(); }
 }

@@ -1,4 +1,4 @@
-import { isMetaMedia } from './social-media.ts';
+import { directMetaVideo, isMetaMedia } from './social-media.ts';
 import type { SocialCapture } from './types.ts';
 
 const handlePart = '[a-z0-9._]{1,30}';
@@ -118,7 +118,7 @@ export function instagramPostLinks(doc: Document, url: string, handle: string) {
 function mountedMedia(node: ObjectRecord, posters: string[]): string | undefined {
   const video = node.media_type === 2;
   const variants = video && Array.isArray(node.video_versions) ? node.video_versions : [];
-  const src = variants.map(v => mediaUrl(record(v)?.url)).find(Boolean);
+  const src = variants.map(v => directMetaVideo(record(v)?.url)).find(Boolean);
   if (src) return src;
   const images = record(node.image_versions2)?.candidates;
   const image = (Array.isArray(images) && images.map(v => mediaUrl(record(v)?.url)).find(Boolean)) ||
@@ -215,7 +215,7 @@ function publicMedia(doc: ParentNode, item: Item, handle: string) {
     const imageLink = embed.querySelector('.Content a.EmbeddedMedia');
     if (detail(imageLink?.getAttribute('href') || '', handle)?.id !== item.id) return;
     const image = mediaUrl(imageLink?.querySelector('img.EmbeddedMediaImage')?.getAttribute('src'));
-    if (image) return { caption, media: [image], posters: [] };
+    if (image) return { caption, media: [image], posters: [], videos: [] };
     return;
   }
   if (kind !== 'GraphSidecar' && kind !== 'GraphVideo') return;
@@ -225,19 +225,20 @@ function publicMedia(doc: ParentNode, item: Item, handle: string) {
   const nodes = kind === 'GraphSidecar' && Array.isArray(edges) ? edges.map(edge => record(record(edge)?.node)) :
     kind === 'GraphVideo' ? [graph] : [];
   if (!nodes.length) return;
-  const media: string[] = [], posters: string[] = [];
+  const media: string[] = [], posters: string[] = [], videos: string[] = [];
   for (const node of nodes) {
     if (!node || typeof node.is_video !== 'boolean') return;
-    const video = node.is_video && mediaUrl(node.video_url);
+    const video = node.is_video && directMetaVideo(node.video_url);
     const image = mediaUrl(node.display_url);
     const src = video || image;
     if (!src) return;
     if (node.is_video && !video) posters.push(src);
+    if (video) videos.push(video);
     media.push(src);
   }
   const captions = record(graph.edge_media_to_caption)?.edges;
   const text = Array.isArray(captions) && record(record(captions[0])?.node)?.text;
-  return { caption: typeof text === 'string' ? text : caption, media, posters };
+  return { caption: typeof text === 'string' ? text : caption, media, posters, videos };
 }
 
 function publicTimestamp(doc: ParentNode, item: Item, handle: string): Timestamp | undefined {
@@ -284,7 +285,10 @@ async function readInstagramPost(parse: ParsePage, item: Item, handle: string, s
   if (!post) return;
   const page = await anonymousPage(parse, item.url, signal, request);
   const timestamp = page && publicTimestamp(page, item, handle);
-  if (timestamp) return capture(item, handle, timestamp, post.caption, post.media, 'public', post.posters);
+  if (timestamp) return {
+    ...capture(item, handle, timestamp, post.caption, post.media, 'public', post.posters),
+    ...(post.videos.length ? { videos: post.videos } : {}),
+  };
 }
 
 export function createInstagramCollector(onPosts: (posts: SocialCapture[]) => void, request: typeof fetch = fetch) {

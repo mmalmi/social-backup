@@ -1,4 +1,4 @@
-import { isMetaMedia } from './social-media.ts';
+import { directMetaVideo, isMetaMedia } from './social-media.ts';
 import type { CaptureDelivery, Settings, SocialCapture, SocialNetwork } from './types.ts';
 import { instagramPermalink, instagramProfile } from './instagram.ts';
 import { facebookPermalink, facebookProfile } from './facebook.ts';
@@ -51,6 +51,8 @@ export function validateSocialPost(post: SocialCapture, network: SocialNetwork, 
     if (!Array.isArray(urls) || urls.length > 100 || !urls.every(isMetaMedia))
       throw Error('Invalid attachment.');
   }
+  if (post.videos !== undefined && (!Array.isArray(post.videos) || post.videos.length > 100 || !post.videos.every(directMetaVideo)))
+    throw Error('Invalid attachment.');
 }
 
 export function socialTemplate(post: SocialCapture) {

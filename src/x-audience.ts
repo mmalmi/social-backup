@@ -62,6 +62,7 @@ function extractedPost(html: string, author: string, id: string): Capture | unde
   }
   const parts = [decode(text).trim()].filter(Boolean);
   const posters: string[] = [];
+  const videos: string[] = [];
   for (const item of record.media_entities2) {
     if (
       typeof item.expanded_url !== 'string' ||
@@ -81,6 +82,7 @@ function extractedPost(html: string, author: string, id: string): Capture | unde
     const asset = video ?? item.media_url_https;
     if (typeof asset !== 'string' || !/^https:\/\/(?:pbs|video)\.twimg\.com\//.test(asset)) return;
     if (!video && item.type !== 'photo') posters.push(asset);
+    if (video) videos.push(video);
     parts.push(asset);
   }
   const child = record.quoted_tweet_results?.result;
@@ -103,6 +105,7 @@ function extractedPost(html: string, author: string, id: string): Capture | unde
     visibility: 'public',
     ...(replyTo && { replyTo }),
     ...(posters.length ? { posters } : {}),
+    ...(videos.length ? { videos } : {}),
   };
 }
 

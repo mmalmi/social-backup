@@ -10,6 +10,7 @@ import { compactHistoryIndex } from './blocks.ts';
 import { ArchiveEventBus } from './archive-event-bus.ts';
 import { zipSync, strToU8 } from 'fflate';
 import { mediaReferences } from './media-refs.ts';
+import { rememberVideos } from './capture-videos.ts';
 import { openMediaBlocks } from './media-files.ts';
 import { hex, unhex } from './model.ts';
 
@@ -128,9 +129,10 @@ export function append(db: Archive, entries: Entry[], pubkey: string) {
 }
 
 export async function stagePosts(db: Archive, posts: Capture[]) {
-  const tx = db.transaction(['sources', 'drafts', 'localCaptures', 'heldEvents', 'outbox', 'meta', 'xMatches'], 'readwrite');
+  const tx = db.transaction(['sources', 'drafts', 'localCaptures', 'heldEvents', 'outbox', 'meta', 'xMatches', 'mediaRefs', 'mediaFiles'], 'readwrite');
   for (const post of posts) {
     const key = 'x:' + post.id;
+    await rememberVideos(tx, key, post);
     const id = await tx.objectStore('sources').get(key);
     if (id && post.visibility === 'private' && !await tx.objectStore('xMatches').getKey(key)) {
       await holdCapture(tx, id, key);
@@ -176,15 +178,16 @@ async function holdCapture(
 }
 
 export async function saveSocialCaptures(db: Archive, posts: SocialCapture[]) {
-  const tx = db.transaction(['localCaptures', 'mediaRefs', 'sources', 'drafts', 'heldEvents', 'outbox', 'meta'], 'readwrite');
+  const tx = db.transaction(['localCaptures', 'mediaRefs', 'mediaFiles', 'sources', 'drafts', 'heldEvents', 'outbox', 'meta'], 'readwrite');
   for (const post of posts) {
     const key = post.source + ':' + post.id;
     const previous = await tx.objectStore('localCaptures').get(key);
+    if (previous?.visibility === 'public' && post.visibility === 'unknown') continue;
+    await rememberVideos(tx, key, post);
     const eventId = await tx.objectStore('sources').get(key);
     if (eventId && post.visibility === 'private') {
       await holdCapture(tx, eventId, key);
-    } else if ((previous?.visibility === 'public' && post.visibility === 'unknown') ||
-        (eventId && !await tx.objectStore('heldEvents').getKey(eventId))) continue;
+    } else if (eventId && !await tx.objectStore('heldEvents').getKey(eventId)) continue;
     await tx.objectStore('localCaptures').put(post, key);
     if (post.visibility === 'public') await tx.objectStore('drafts').put(post, key);
     else await tx.objectStore('drafts').delete(key);
