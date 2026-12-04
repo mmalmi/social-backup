@@ -1128,7 +1128,8 @@ test('two-way sync restores an empty archive, reconciles both sides and retries 
   await success('broadcast');
   await idle();
   assert.equal(relay.filters.length, start + 1);
-  assert.ok(relay.reads.every((f) => f.ids && f.ids.length <= 100));
+  assert.ok(relay.reads.every(f => (f.ids && f.ids.length <= 100) ||
+    (f.kinds?.length === 1 && f.kinds[0] === 10002 && f.limit === 1 && f.authors?.[0] === pubkey)));
   assert.deepEqual(
     relay.sent.map((e) => e.id),
     [local.id],
@@ -3152,7 +3153,7 @@ test('self-quotes fetch and archive public originals on all three networks befor
     assert.ok(
       parent.content.includes(other) && parent.content.includes('https://x.com/bob/status/11'),
     );
-    assert.equal(await db.count('outbox'), 4);
+    assert.equal((await db.getAll('outbox')).filter(row => row.relay === relayURL).length, 4);
     const before = reads.length;
     await success('capture', { posts: [{ ...post, id: '98' }] }, x);
     await until(async () => !!(await db.getKey('sources', 'x:98')));
@@ -3416,6 +3417,66 @@ test('follow-list flowers look up locally on each platform and open only a curre
   } finally {
     held.resolve();
     await idle();
+    await success('logout', { pubkey: owner });
+  }
+});
+
+test('own publications add signed write relays by default and honor list changes and opt-out', async t => {
+  const secret = generateSecretKey(), owner = getPublicKey(secret);
+  const base = 'wss://backup.example.com/', write = 'wss://writer.example.com/',
+    both = 'wss://both.example.com/', read = 'wss://reader.example.com/';
+  const selected = fixtureRelay(base), writer = fixtureRelay(write), shared = fixtureRelay(both), reader = fixtureRelay(read);
+  const conf = { pubkey: owner, handle: 'alice', capture: true, relaySync: false, relays: base };
+  const addList = (created_at: number, tags: string[][]) => {
+    const event = finalizeEvent({ kind: 10002, created_at, tags, content: '' }, secret);
+    selected.stored.set(event.id, event);
+  };
+  const capture = (id: string) => success('capture', { posts: [{ id, author: 'alice', text: 'Post ' + id, time: 1700000000 }] }, x);
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => publicTweet(url, 'Post ' + String(url).split('/').at(-1)));
+  addList(1, [['r', write, 'write'], ['r', both], ['r', base, 'write'], ['r', read, 'read']]);
+  await success('login', { key: nsecEncode(secret) });
+  await success('settings', conf);
+  await idle();
+  const db = await openArchive('nostr-backup-' + owner);
+  const gate = Promise.withResolvers<void>();
+  try {
+    selected.holdRead = gate.promise;
+    await capture('831');
+    await until(() => selected.sent.some(event => event.kind === 1));
+    assert.equal(writer.sent.length, 0);
+    gate.resolve();
+    await idle();
+    assert.deepEqual(writer.sent.map(event => event.id), selected.sent.map(event => event.id));
+    assert.deepEqual(shared.sent.map(event => event.id), writer.sent.map(event => event.id));
+    assert.equal((await success('status')).relays.some(relay => relay.url === write), true);
+    const lookups = () => selected.reads.filter(f => f.kinds?.includes(10002));
+    assert.deepEqual(lookups(), [{ authors: [owner], kinds: [10002], limit: 1 }]);
+
+    await capture('832');
+    await until(() => writer.sent.length === 2);
+    await idle();
+    assert.equal(lookups().length, 1);
+    assert.equal(writer.reads.length + writer.filters.length + reader.sent.length, 0);
+
+    addList(2, [['r', both], ['r', write, 'read']]);
+    const clock = Date.now() + 86400001;
+    t.mock.method(Date, 'now', () => clock);
+    await capture('833');
+    await until(() => shared.sent.length === 3);
+    await idle();
+    assert.equal(writer.sent.length, 2);
+    assert.equal(lookups().length, 2);
+    await success('settings', { ...conf, useOwnWriteRelays: false });
+    await capture('834');
+    await until(() => selected.sent.length === 4);
+    await idle();
+    assert.equal(shared.sent.length, 3);
+    assert.equal(lookups().length, 2);
+    assert.equal(await db.count('outbox'), 0);
+  } finally {
+    gate.resolve();
+    await idle();
+    db.close();
     await success('logout', { pubkey: owner });
   }
 });

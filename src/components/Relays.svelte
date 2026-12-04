@@ -94,6 +94,10 @@
   </div>
   <details id="relaySelector" open={!saved.length}>
     <summary id="relaySummary">Choose relays ({saved.length} selected)</summary>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.useOwnWriteRelays} onchange={() => save().catch(() => {})} />
+      Also send to my Nostr write relays
+    </label>
     <div id="relayChoices">
       {#each choices as url (url)}
         <label class="check"

@@ -39,6 +39,7 @@ import { updateReceivingAddress } from './receiving-address.ts';
 import { paymentConsent } from './tip-consent.ts';
 import { coinbaseRate, FRESH_SECONDS, snortRate, SNORT_RATES, TIP_CURRENCIES } from './rates.ts';
 import { openArchive, queueBroadcast, stagePosts, saveSocialCaptures, savedPosts } from './archive.ts';
+import { additionalWriteRelays, needsOwnWriteRelays, publicationTargets, readWriteRelayCache, refreshWriteRelays, resolveWriteTargets } from './own-write-relays.ts';
 import { deliverPending } from './broadcast.ts';
 import { relaySource, RateLimitAwarePool, RelayRateLimitError, retryRelayOutbox } from 'nostr-pubsub';
 import { createUploadAuth } from 'nostr-tools/nipb7';
@@ -131,7 +132,7 @@ async function signDrafts(db: Archive) {
   const conf = await settings(),
     key = await sessionKey();
   if (!key || getPublicKey(unhex(key)) !== conf.pubkey) return;
-  const archive = new ArchiveEventBus(db, conf.pubkey, conf.relays);
+  const archive = new ArchiveEventBus(db, conf.pubkey, publicationTargets(conf));
   const secret = unhex(key);
   let published = false;
   let pending = (await db.getAll('drafts')).filter((post) => {
@@ -432,7 +433,7 @@ async function signOwnVersion(db: Archive, conf: Settings, template: EventTempla
   if (!key || getPublicKey(unhex(key)) !== conf.pubkey) throw Error('Unlock your profile first.');
   if (template.kind === 0) validatePublicProfile(template, key);
   const event = finalizeEvent(template, unhex(key));
-  await new ArchiveEventBus(db, conf.pubkey, conf.relays).publishBatch([{ event, announce: true }]);
+  await new ArchiveEventBus(db, conf.pubkey, publicationTargets(conf)).publishBatch([{ event, announce: true }]);
   return event;
 }
 
@@ -455,7 +456,7 @@ function updateXLink(db: Archive, conf: Settings, next?: XLink) {
     if (!key || getPublicKey(unhex(key)) !== conf.pubkey) throw Error('Unlock your profile first.');
     const event = finalizeEvent(template, unhex(key));
     await write(async () => {
-      await new ArchiveEventBus(db, conf.pubkey, conf.relays).publishBatch([{ event, announce: true }]);
+      await new ArchiveEventBus(db, conf.pubkey, publicationTargets(conf)).publishBatch([{ event, announce: true }]);
       await saveDirectory(db, [event]);
       const tx = db.transaction('meta', 'readwrite');
       if (next) await tx.store.put(next, 'xLink');
@@ -788,38 +789,63 @@ async function run() {
       else if (cursor?.scope === scope && cursor.through) due = cursor.through * 1000 + day;
       if (importNow || (conf.relaySync && now >= due)) imports.add(url);
     }
-    const destinations = conf.relays.filter(
-      (url) =>
-        imports.has(url) ||
-        pending.some((row) => row.relay === url) ||
-        pointer?.pending.includes(url),
-    );
-    if (!destinations.length) return;
-    for (const url of destinations) relayProgress.set(url, { ...idleRelay(), phase: 'queued' });
-    await retryRelayOutbox(
-      destinations,
-      {
-        deadline: (url) => readCooldown(db, url),
-        async defer(url, until) {
-          if (imports.has(url)) await schedulePoll(url, until);
-          await db.put('meta', until, ['retryAfter', url]);
-          await api.alarms.create('relay-retry:' + url, { when: until });
+    // Selected relays can deliver immediately while the independent own-list lookup runs.
+    const passes = await Promise.allSettled([
+      runDestinations(conf.relays, pending, pointer, false),
+      deliverOwnRelays(),
+    ]);
+    for (const pass of passes) if (pass.status === 'rejected') throw pass.reason;
+    if (!relayProgress.size) return;
+
+    async function deliverOwnRelays() {
+      if (!needsOwnWriteRelays(conf, pending, pointer)) return;
+      const cache = await refreshWriteRelays(db, conf);
+      const current = await settings();
+      if (changing || current.pubkey !== conf.pubkey || current.useOwnWriteRelays === false ||
+          JSON.stringify(current.relays) !== JSON.stringify(conf.relays)) return;
+      if (!cache.complete && !cache.latest) return;
+      const urls = additionalWriteRelays(current, cache);
+      await resolveWriteTargets(db, conf.pubkey, pending, urls);
+      if (urls.length) {
+        const rows = (await db.getAll('outbox')).filter(row => row.ownWrite && canDeliverCapture(row, current));
+        await runDestinations(urls, rows, await readPointer(db), true);
+      }
+    }
+
+    async function runDestinations(urls: string[], batch: typeof pending, index: typeof pointer, discovered: boolean) {
+      const destinations = urls.filter(url => imports.has(url) ||
+        batch.some(row => row.relay === url && canDeliverCapture(row, conf)) || index?.pending.includes(url));
+      for (const url of destinations) relayProgress.set(url, { ...idleRelay(), phase: 'queued' });
+      await retryRelayOutbox(
+        destinations,
+        {
+          deadline: (url) => readCooldown(db, url),
+          async defer(url, until) {
+            if (imports.has(url)) await schedulePoll(url, until);
+            await db.put('meta', until, ['retryAfter', url]);
+            await api.alarms.create('relay-retry:' + url, { when: until });
+          },
         },
-      },
-      (url) => runRelay(url).finally(() => pool.close([url])),
-      (url, until) => {
-        const progress = relayProgress.get(url)!;
-        progress.phase = 'retry';
-        progress.detail = reports[url] =
-          'Rate limited · Retry after ' + new Date(until).toLocaleString();
-      },
-      (url, error) => {
-        const progress = relayProgress.get(url)!;
-        progress.phase = 'error';
-        progress.detail = reports[url] = errorMessage(error);
-      },
-    );
-    async function runRelay(url: string) {
+        (url) => runRelay(url, batch.filter(row => row.relay === url), !!index?.pending.includes(url), discovered).finally(() => pool.close([url])),
+        (url, until) => {
+          const progress = relayProgress.get(url)!;
+          progress.phase = 'retry';
+          progress.detail = reports[url] =
+            'Rate limited · Retry after ' + new Date(until).toLocaleString();
+        },
+        (url, error) => {
+          const progress = relayProgress.get(url)!;
+          progress.phase = 'error';
+          progress.detail = reports[url] = errorMessage(error);
+        },
+      );
+    }
+
+    async function runRelay(url: string, rows: typeof pending, publishingIndex: boolean, discovered: boolean) {
+      // A settings change can pause queued writes while connection or inventory work is in flight.
+      const allowRelay = (current: Settings) => !changing && current.pubkey === conf.pubkey &&
+        (current.relays.includes(url) || (discovered && current.useOwnWriteRelays !== false &&
+          JSON.stringify(current.relays) === JSON.stringify(conf.relays)));
       const progress = relayProgress.get(url)!;
       const messages = [];
       const importOptions: ImportOptions = {
@@ -846,20 +872,18 @@ async function run() {
           );
         },
       };
-      const rows = pending.filter((row) => row.relay === url);
       // New captures go out first. Only copies of imported history need the import's inventory.
       const fresh = rows.filter((row) => !row.broadcast),
         copies = rows.filter((row) => row.broadcast);
       const importing = imports.has(url) && (await importOptions.enabled());
       if (importing) await schedulePoll(url, Date.now() + day);
-      const publishingIndex = pointer?.pending.includes(url);
       if (importing || rows.length || publishingIndex) {
         progress.phase = 'connecting';
         await pool.ensureRelay(url, { connectionTimeout: 7000 });
       }
       if (fresh.length) {
         progress.phase = 'broadcasting';
-        const report = await deliverPending(db, url, fresh, settings, conf.pubkey, undefined, progress);
+        const report = await deliverPending(db, url, fresh, settings, conf.pubkey, undefined, progress, allowRelay);
         if (report) messages.push(report);
       }
       let imported: ImportResult | undefined;
@@ -885,11 +909,11 @@ async function run() {
       if (imported?.report) messages.push(imported.report);
       if (copies.length) {
         progress.phase = 'broadcasting';
-        const report = await deliverPending(db, url, copies, settings, conf.pubkey, imported, progress);
+        const report = await deliverPending(db, url, copies, settings, conf.pubkey, imported, progress, allowRelay, discovered);
         if (report) messages.push(report);
       }
-      if (!changing && (await settings()).relays.includes(url)) {
-        if (publishingIndex) progress.phase = 'index';
+      if (publishingIndex && allowRelay(await settings())) {
+        progress.phase = 'index';
         const receipt = await deliverIndexPointer(db, url, publish);
         if (receipt) messages.push(receipt);
       }
@@ -990,6 +1014,7 @@ async function configure(msg: Message<'settings'>) {
     handle,
     relays,
     relaysConfigured: true,
+    useOwnWriteRelays: msg.useOwnWriteRelays ?? prev.useOwnWriteRelays ?? true,
     capture: !!msg.capture,
     social,
     skipCrossposts: msg.skipCrossposts ?? prev.skipCrossposts ?? true,
@@ -1501,7 +1526,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         const latest = newestProfile([candidate, ...local.events.map(r => r.event)], conf.pubkey)!;
         await recordVersions(db, conf, [latest]);
         const event = finalizeEvent(updateReceivingAddress(latest, msg.enabled), unhex(key));
-        await new ArchiveEventBus(db, conf.pubkey, conf.relays).publishBatch([{event, announce: true}]);
+        await new ArchiveEventBus(db, conf.pubkey, publicationTargets(conf)).publishBatch([{event, announce: true}]);
         void kick();
       });
     }
@@ -1555,9 +1580,10 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         const lastRun: LastRun | null | undefined =
           storedRun?.pubkey && storedRun.pubkey !== conf.pubkey ? undefined : storedRun;
         // Rows for removed relays, paused capture or local-only events are kept but will not send now.
+        const writeRelays = [...conf.relays, ...additionalWriteRelays(conf, await readWriteRelayCache(db, conf.pubkey))];
         const heldIds = new Set(await db.getAllKeys('heldEvents'));
         const pending = (await db.getAll('outbox')).filter(
-          (row) => conf.relays.includes(row.relay) && canDeliverCapture(row, conf) && !heldIds.has(row.id),
+          (row) => (conf.relays.includes(row.relay) || (row.ownWrite && writeRelays.includes(row.relay))) && canDeliverCapture(row, conf) && !heldIds.has(row.id),
         );
         const stats = db.transaction(['sources', 'drafts', 'xMatches', 'xMedia', 'mediaRefs', 'localCaptures', 'heldEvents']);
         const local = stats.objectStore('localCaptures');
@@ -1590,7 +1616,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         for (const row of pending) queued.set(row.relay, (queued.get(row.relay) ?? 0) + 1);
         const connections = pool.listConnectionStatus();
         const relays: RelayStatus[] = await Promise.all(
-          conf.relays.map(async (url) => {
+          writeRelays.map(async (url) => {
             const progress = (relayOwner === conf.pubkey
               ? relayProgress.get(url)
               : undefined) ??
@@ -1603,6 +1629,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
               ...progress,
               lastSyncedAt,
               url,
+              ownWriteRelay: !conf.relays.includes(url),
               connection: connections.get(normalizeURL(url))
                 ? 'connected'
                 : progress.phase === 'connecting'
@@ -1647,7 +1674,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
             changing ||
             current.pubkey !== conf.pubkey ||
             current.blossomServer !== conf.blossomServer ||
-            JSON.stringify(current.relays) !== JSON.stringify(conf.relays)
+            JSON.stringify(publicationTargets(current)) !== JSON.stringify(publicationTargets(conf))
           )
             throw Error('The active profile or backup destinations changed.');
           const key = await sessionKey();
@@ -1814,7 +1841,10 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       }
       case 'broadcast': {
         if (running) throw Error('Wait for the current sync to finish.');
-        const count = await write(async () => queueBroadcast(db, await settings()));
+        const count = await write(async () => {
+          const current = await settings();
+          return queueBroadcast(db, current, publicationTargets(current));
+        });
         void kick(conf.relaySync);
         return count;
       }
@@ -1884,8 +1914,9 @@ function pageReport(msg: PageReport): PageReport {
 async function relaysDown(db: Archive, conf: Settings) {
   if (!conf.relays.length) return false;
   const last = await accountRecord('lastRun');
+  const urls = [...conf.relays, ...additionalWriteRelays(conf, await readWriteRelayCache(db, conf.pubkey))];
   return last?.pubkey === conf.pubkey &&
-    conf.relays.every((url) => ['retry', 'error'].includes(last.relays?.[url]?.phase ?? '')) &&
+    urls.every((url) => ['retry', 'error'].includes(last.relays?.[url]?.phase ?? '')) &&
     (await db.count('outbox')) > 0;
 }
 api.tabs.onRemoved.addListener((id) => void api.storage.session.remove(`site-${id}`).catch(() => {}));
@@ -1956,7 +1987,7 @@ async function copyProfileImages(key: Uint8Array, profile: NewProfile, published
         kind: 0, tags: [], content: JSON.stringify(content),
         created_at: Math.max(Math.floor(Date.now() / 1000), published.created_at + 1),
       }, key);
-      await archiveRouter(db, conf.pubkey, conf.relays).publish(event, localArchive);
+      await archiveRouter(db, conf.pubkey, publicationTargets(conf)).publish(event, localArchive);
     });
   } finally {
     db.close();

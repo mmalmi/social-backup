@@ -17,6 +17,8 @@ export async function deliverPending(
   pubkey: string,
   imported?: ImportResult,
   progress?: RelayProgress,
+  allowRelay: (conf: Settings) => boolean = conf => conf.relays.includes(url),
+  writeOnly = false,
 ) {
   // A kind-limited import cannot establish presence of the entire broadcast queue.
   const have = imported?.kinds ? undefined : imported?.have;
@@ -26,7 +28,7 @@ export async function deliverPending(
     async enabled(row) {
       const conf = await settings();
       return (
-        conf.pubkey === pubkey && conf.relays.includes(url) && canDeliverCapture(row, conf) &&
+        conf.pubkey === pubkey && allowRelay(conf) && canDeliverCapture(row, conf) &&
         (!('historySlot' in row) || !!await db.getKey('outbox', [row.id, url])) &&
         !(await db.getKey('heldEvents', row.id))
       );
@@ -78,7 +80,7 @@ export async function deliverPending(
             .map((row) => row.id),
         );
       }
-      if (mode === 'Direct broadcast') return;
+      if (writeOnly || mode === 'Direct broadcast') return;
       const since = batch[0].created_at,
         until = batch[batch.length - 1].created_at;
       if (since === undefined || until === undefined) return;

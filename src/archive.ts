@@ -222,6 +222,7 @@ export async function inventory(db: Archive, since: number, until: number, kinds
 export async function queueBroadcast(
   db: Archive,
   { relays, relaySync, pubkey }: Pick<Settings, 'relays' | 'relaySync' | 'pubkey'>,
+  targets = relays,
 ) {
   if (!relays.length) throw Error('Save at least one relay before broadcasting.');
   const tx = db.transaction(['events', 'eventHistory', 'outbox', 'meta', 'mediaRefs', 'cursors', 'heldEvents'], 'readwrite');
@@ -242,7 +243,7 @@ export async function queueBroadcast(
     if (await tx.objectStore('heldEvents').getKey(event.id)) continue;
     await enqueueRelayPublication(
       event,
-      relays,
+      targets,
       (row) => isHistoryKind(event.kind) ? queueHistoryDelivery(tx, event, row) : outbox.put(row, [row.id, row.relay]),
       { broadcast: true },
     );

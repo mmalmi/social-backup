@@ -6,6 +6,7 @@ import { archiveRouter, localArchive } from './archive-event-bus.ts';
 import { openArchive } from './archive.ts';
 import { hex, secretKey } from './model.ts';
 import { DEFAULT_BLOSSOM_SERVER, mediaServers, publicMediaURL } from './media-refs.ts';
+import { publicationTargets } from './own-write-relays.ts';
 import { DEFAULT_RELAYS } from './default-relays.ts';
 import { accountRecord, writeAccountRecords } from './account-storage.ts';
 
@@ -19,6 +20,7 @@ export const defaults: Settings = {
   handle: '',
   capture: true,
   relaySync: true,
+  useOwnWriteRelays: true,
   relays: DEFAULT_RELAYS,
   blossomServer: DEFAULT_BLOSSOM_SERVER,
   social: { instagram: { handle: '', capture: true }, facebook: { handle: '', capture: true } },
@@ -26,7 +28,7 @@ export const defaults: Settings = {
 const accountKey = (pubkey: string) => `account:${pubkey}` as const;
 function withDefaults(conf: Settings): Settings {
   const servers = mediaServers(conf);
-  conf = { ...conf, blossomServer: servers.find(publicMediaURL) ?? servers[0], blossomServers: servers,
+  conf = { ...conf, useOwnWriteRelays: conf.useOwnWriteRelays ?? true, blossomServer: servers.find(publicMediaURL) ?? servers[0], blossomServers: servers,
     social: { ...defaults.social, ...conf.social } };
   return !conf.relays.length && !conf.relaysConfigured
     ? { ...conf, relays: [...DEFAULT_RELAYS], relaySync: true }
@@ -110,7 +112,7 @@ export async function login(value: string, profile?: NewProfile) {
         },
         key,
       );
-      const receipt = await archiveRouter(db, pubkey, conf.relays).publish(event, localArchive);
+      const receipt = await archiveRouter(db, pubkey, publicationTargets(conf)).publish(event, localArchive);
       if (!receipt.accepted) throw Error(receipt.reason ?? 'Could not save the profile.');
       published = event;
     } finally {

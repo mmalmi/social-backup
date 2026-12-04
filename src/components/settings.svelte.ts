@@ -7,6 +7,7 @@ import { DEFAULT_MEDIA_MIB } from '../media-files.ts';
 export const form = $state({
   relays: '',
   relaySync: true,
+  useOwnWriteRelays: true,
   kindMode: 'all',
   kinds: '',
   mediaMiB: DEFAULT_MEDIA_MIB as number | null,
@@ -16,6 +17,7 @@ export const form = $state({
 export function loadForm(conf: Settings) {
   form.relays = conf.relays.join('\n');
   form.relaySync = conf.relaySync;
+  form.useOwnWriteRelays = conf.useOwnWriteRelays !== false;
   form.kindMode = conf.relayKinds?.mode ?? 'all';
   form.kinds = conf.relayKinds?.kinds.join(', ') ?? '';
   form.mediaMiB = conf.mediaMiB ?? DEFAULT_MEDIA_MIB;

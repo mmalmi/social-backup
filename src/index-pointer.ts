@@ -10,7 +10,7 @@ import { createNostrRefResolver, NostrEventStore } from '@hashtree/nostr';
 import * as nip19 from 'nostr-tools/nip19';
 import { normalizeServerTag } from 'nostr-tools/nipb7';
 
-type IndexSettings = Pick<Settings, 'pubkey' | 'relays' | 'blossomServer'>;
+type IndexSettings = Pick<Settings, 'pubkey' | 'relays' | 'blossomServer' | 'useOwnWriteRelays'>;
 export const indexName = (pubkey: string) => nip19.npubEncode(pubkey) + '/my-events';
 
 async function signIndexRoot(
@@ -133,6 +133,7 @@ async function prepareIndexPointer(
       server,
       event,
       pending: [...conf.relays],
+      ...(conf.useOwnWriteRelays !== false && { resolveOwnWriteRelays: true }),
       acknowledged: same ? previous.acknowledged.filter((url) => !conf.relays.includes(url)) : [],
     },
     'indexPointer',

@@ -73,6 +73,7 @@
         blossomServer: form.blossomServers,
         mediaMiB: form.mediaMiB ?? undefined,
         relaySync: form.relaySync,
+        useOwnWriteRelays: form.useOwnWriteRelays,
         relayKinds: { mode: form.kindMode, list: form.kinds },
       });
     } catch (error) {

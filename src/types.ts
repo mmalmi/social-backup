@@ -37,6 +37,7 @@ export interface Settings {
   relayKinds?: RelayKindFilter;
   relays: string[];
   relaysConfigured?: boolean;
+  useOwnWriteRelays?: boolean;
   blossomServer?: string;
   blossomServers?: string[];
   mediaMiB?: number;
@@ -74,7 +75,7 @@ export interface Entry {
   /** Send this own event to relays even when its kind is not a post, such as a follow list. */
   announce?: boolean;
 }
-export type CaptureDelivery = Delivery & { network?: SocialNetwork; historySlot?: [string, number, string] };
+export type CaptureDelivery = Delivery & { network?: SocialNetwork; ownWrite?: boolean; historySlot?: [string, number, string] };
 export type { CaptureDelivery as Delivery };
 export interface MediaReference {
   eventId: string;
@@ -108,6 +109,7 @@ export interface IndexPointer {
   event: Event;
   pending: string[];
   acknowledged: string[];
+  resolveOwnWriteRelays?: boolean;
 }
 export interface BlossomDelivery {
   hash: string;
@@ -123,7 +125,7 @@ export interface ArchiveSchema extends DBSchema {
   blossomOutbox: { key: [string, string]; value: BlossomDelivery; indexes: { server: string } };
   xDirectory: { key: [string, number]; value: import('./x-directory.ts').DirectoryRow; indexes: { handles: string } };
   blocks: { key: string; value: Uint8Array };
-  meta: { key: string | string[]; value: IncomingSummary | WalletIntent | CID | IndexPointer | RelayPoll | number | boolean | string[] | XLink | (Partial<TipTarget> & { at: number }) | { value: number; at: number } };
+  meta: { key: string | string[]; value: import('./own-write-relays.ts').WriteRelayCache | IncomingSummary | WalletIntent | CID | IndexPointer | RelayPoll | number | boolean | string[] | XLink | (Partial<TipTarget> & { at: number }) | { value: number; at: number } };
   events: { key: string; value: Event; indexes: { created_at: number } };
   drafts: { key: string; value: Capture | SocialCapture };
   localCaptures: { key: string; value: Capture | SocialCapture };
@@ -173,6 +175,7 @@ export interface RelayProgress {
 }
 export interface RelayStatus extends RelayProgress {
   url: string;
+  ownWriteRelay?: boolean;
   connection: 'connected' | 'connecting' | 'disconnected';
   pending: number;
   retryAt?: number;

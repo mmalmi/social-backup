@@ -21,6 +21,7 @@
     <li class="relayRow {relayTone(relay)}">
       <div>
         <strong title={relay.url}>{relayHost(relay.url)}</strong>
+        {#if relay.ownWriteRelay}<small>Nostr write relay</small>{/if}
         {#if connection[relay.connection]}<small class="relayConnection">{connection[relay.connection]}</small>{/if}
       </div>
       <div>
