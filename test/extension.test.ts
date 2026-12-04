@@ -2819,7 +2819,8 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
   const server = 'https://video-backup.example';
   const bytes = new Uint8Array(await readFile('test/fixtures/clip.mp4'));
   const hash = createHash('sha256').update(bytes).digest('hex');
-  const copy = 'https://cdn.video-backup.example/' + hash + '.mp4';
+  const receipt = 'https://cdn.video-backup.example/storage/' + hash;
+  const copy = server + '/' + hash + '.mp4';
   const source = 'https://video.twimg.com/ext_tw_video/42/clip.mp4?tag=1';
   const metaSource = 'https://scontent.xx.fbcdn.net/v/clip?token=verified';
   const facebook = 'https://www.facebook.com/alice';
@@ -2875,7 +2876,7 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
     assert.ok(verifyEvent(auth) && auth.pubkey === owner);
     assert.ok(auth.tags.some(tag => tag[0] === 'x' && tag[1] === hash));
     uploads++;
-    return Response.json({ url: copy, sha256: hash, size: bytes.length });
+    return Response.json({ url: receipt, sha256: hash, size: bytes.length });
   });
   await success('login', { key: nsecEncode(secret) });
   const db = await openArchive('nostr-backup-' + owner);
@@ -2886,7 +2887,7 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
     await append(db, [{ event: old, source: 'x:398' }], owner);
     const post = { author: 'alice', time: 1700000000, text: 'Mounted caption' };
     await success('capture', { posts: [{ ...post, id: '398' }] }, x);
-    await until(async () => (await db.get('mediaFiles', hash))?.copyUrls?.[server] === copy);
+    await until(async () => (await db.get('mediaFiles', hash))?.copyUrls?.[server] === receipt);
     assert.equal(await db.get('sources', 'x:398'), old.id);
     assert.equal((await db.get('events', old.id))?.content, old.content);
     assert.equal(await db.count('events'), 1);
@@ -2912,7 +2913,7 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
     const page = await archivePage(t, installPageStorage);
     page.location.hash = '#media';
     page.dispatchEvent(new page.Event('hashchange'));
-    await until(() => page.document.querySelector('#mediaList a')?.getAttribute('href') === copy);
+    await until(() => page.document.querySelector('#mediaList a')?.getAttribute('href') === receipt);
     assert.match(page.document.querySelector('#mediaList a')!.textContent, /Open video on cdn\.video-backup\.example/);
   } finally { db.close(); await success('logout', { pubkey: owner }); }
 });

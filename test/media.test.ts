@@ -23,6 +23,33 @@ const photo = 'https://old.example/image.jpg';
 const body = new Uint8Array(2 * 1024 * 1024 + 23).map((_, i) => i % 251);
 const digest = hex(await sha256(body));
 const imeta = ['imeta', 'url ' + photo, 'm image/jpeg', 'x ' + digest];
+test('cached Blossom photos get file extensions in signed content, posters and mirror tags', async () => {
+  const db = await openArchive(crypto.randomUUID());
+  const source = 'https://pbs.twimg.com/media/sample?format=png';
+  const post = { author: 'alice', id: '123', time: 1234, text: source, posters: [source] };
+  const server = 'https://blossom.band', mirror = 'https://mirror.example';
+  const bare = server + '/' + digest;
+  const cdn = 'https://cdn.example/photos/' + digest + '.jpeg?v=2';
+  try {
+    await db.put('xMedia', { hash: digest, server, url: bare }, source);
+    const sign = () => readyCaptureEntry(db, post, [server, mirror], key, new Map(), pubkey);
+    // Older receipts can predate the locally stored file and its MIME type.
+    assert.equal((await sign())?.event.content, bare + '.png');
+    await db.put('mediaFiles', {
+      sha256: digest, size: body.length, mime: 'image/jpeg', blocks: [], cid: { hash: digest, key: '' },
+      copies: [server, mirror], copyUrls: { [server]: bare, [mirror]: cdn },
+    });
+    const entry = await sign();
+    assert.equal(entry?.event.content, bare + '.jpg');
+    assert.deepEqual(entry.posters, [bare + '.jpg']);
+    assert.deepEqual(entry.event.tags.filter(tag => tag[0] === 'imeta'),
+      [['imeta', 'url ' + bare + '.jpg', 'x ' + digest, 'fallback ' + cdn]]);
+    const file = (await db.get('mediaFiles', digest))!;
+    await db.put('mediaFiles', { ...file, copyUrls: { [server]: cdn, [mirror]: mirror + '/' + digest } });
+    assert.deepEqual((await sign())?.event.tags.filter(tag => tag[0] === 'imeta'),
+      [['imeta', 'url ' + cdn, 'x ' + digest, 'fallback ' + mirror + '/' + digest + '.jpg']]);
+  } finally { db.close(); }
+});
 test('video drafts retry temporary errors, respect the size limit, and recheck visibility before upload', async () => {
   const db = await openArchive(crypto.randomUUID());
   const url = 'https://video.twimg.com/ext_tw_video/123/movie.mp4';
