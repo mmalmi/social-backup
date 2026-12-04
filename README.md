@@ -30,7 +30,7 @@ To switch keys, post and back up a newer X proof for the new key. Delete the old
 
 ## Signing in to Nostr websites
 
-The extension provides `window.nostr` to websites. On a login or signing prompt, choose **Allow** beside **All operations** to let that site sign in and sign any Nostr event with your current profile without asking again. This includes profile changes and deletions. You can also allow or decline just the current request, or remember a choice for logins, one event kind, or all signatures. Review and revoke a site's choices in **Keys & access → Website permissions**.
+The extension provides `window.nostr` to websites. You can allow or decline a single request or remember a choice for logins, one event kind, or all signatures. **All operations** covers both login and signing for the requesting site and your current Nostr profile, including profile changes and deletions. For HTTP authentication, the prompt shows the method and destination. Only GET and HEAD requests to the requesting site’s own origin can use a remembered approval. Review and revoke a site's choices in **Keys & access → Website permissions**.
 
 ## Development
 

@@ -72,6 +72,7 @@
 <div id="backupActions" hidden={!status}>
   <header class="popupHeader">
     <ProfileCard
+      showPicture={false}
       pubkey={status?.conf.pubkey}
       profile={status?.profile}
       readOnly={!status?.unlocked}

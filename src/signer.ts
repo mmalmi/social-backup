@@ -64,6 +64,22 @@ export function template(value: unknown): EventTemplate {
   if (JSON.stringify(event).length > 131072) throw Error('This request is too large to approve.');
   return event;
 }
+
+function httpRequest(event: EventTemplate, origin: string): Approval['http'] {
+  if (event.kind !== 27235) return;
+  const methods = event.tags.filter(tag => tag[0] === 'method');
+  const urls = event.tags.filter(tag => tag[0] === 'u');
+  if (methods.length !== 1 || urls.length !== 1 || methods[0].length !== 2 || urls[0].length !== 2)
+    throw Error('HTTP authorization requires one method and one destination.');
+  const method = methods[0][1], address = urls[0][1];
+  if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method) || !/^https?:\/\//i.test(address) ||
+      /[\s\x00-\x1f\x7f\\#]/.test(address) || !URL.canParse(address))
+    throw Error('Invalid HTTP authorization method or destination.');
+  const url = new URL(address);
+  if (url.username || url.password) throw Error('The HTTP destination includes credentials.');
+  return { method, url: url.href, requireOnce: url.origin !== origin || (method !== 'GET' && method !== 'HEAD') };
+}
+
 export async function handleSignerRequest(
   msg: Message<'nip07'>,
   sender: Sender,
@@ -85,9 +101,10 @@ export async function handleSignerRequest(
   if (!(await sessionKey())) throw Error('Your profile is locked.');
   if (msg.method !== 'getPublicKey' && msg.method !== 'signEvent') throw Error('This type of request is not supported.');
   const event = msg.method === 'signEvent' ? template(msg.event) : undefined;
+  const http = event && httpRequest(event, grant.origin);
   const remembered = await permissionDecision(pubkey, grant.origin, event?.kind ?? LOGIN);
   if (remembered === false) throw Error('Request declined.');
-  if ((!event && grant.loginPubkey === pubkey) || remembered === true) {
+  if ((!event && grant.loginPubkey === pubkey) || (remembered === true && !http?.requireOnce)) {
     const tab = await api.tabs.get(tabId);
     const current = (await api.storage.session.get(key))[key];
     const secret = await sessionKey();
@@ -109,7 +126,7 @@ export async function handleSignerRequest(
       if (error) reject(error);
       else if (value) resolve(value);
     }
-    requests.set(id, { event, origin: grant.origin, token: grant.token, tabId, pubkey, finish });
+    requests.set(id, { event, http, origin: grant.origin, token: grant.token, tabId, pubkey, finish });
     api.windows
       .create({
         url: api.runtime.getURL('approve.html') + '#' + id,
@@ -127,11 +144,12 @@ export async function approval(msg: Message<'approval'>, sessionKey: SessionKey)
   const request = requests.get(msg.id);
   if (!request) throw Error('Request expired. Ask the site to try again.');
   if (msg.decision === undefined)
-    return { origin: request.origin, event: request.event, pubkey: request.pubkey };
+    return { origin: request.origin, event: request.event, http: request.http, pubkey: request.pubkey };
   if (typeof msg.decision !== 'boolean') throw Error('Invalid approval decision.');
   const scope = msg.scope ?? 'once';
   if (scope !== 'once' && scope !== 'kind' && scope !== 'site' && !(scope === 'signing' && request.event))
     throw Error('Invalid permission scope for this request.');
+  if (request.http?.requireOnce && scope !== 'once') throw Error('Review each HTTP request of this type individually.');
   if (!msg.decision && scope === 'once') {
     request.finish(Error('Request declined.'));
     return;

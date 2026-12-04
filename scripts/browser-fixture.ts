@@ -17,7 +17,8 @@ export async function startBrowserFixture() {
     execFileSync('openssl', ['req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes',
       '-subj', '/CN=x.com', '-days', '1', '-keyout', key, '-out', cert], { stdio: 'ignore' });
     tls = httpsServer({ key: await readFile(key), cert: await readFile(cert) }, (req, res) => {
-      const body = req.url === '/alice/status/123' ? publicTweetHTML('alice', '123', 'Hello\nbackup 🌲', 1704164645) :
+      const body = req.headers.host === 'ordinary.example' ? '<main>Ordinary page</main><iframe srcdoc="<p>Embedded page</p>"></iframe>' :
+        req.url === '/alice/status/123' ? publicTweetHTML('alice', '123', 'Hello\nbackup 🌲', 1704164645) :
         req.url === '/alice' ? profileHTML :
         req.url === '/alice/following' ? '<main data-testid="primaryColumn"><div data-testid="UserCell"><a href="/bob">Bob</a></div></main>' : undefined;
       res.writeHead(body ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -28,7 +29,12 @@ export async function startBrowserFixture() {
   }
   const proxy = httpServer((_req, res) => { res.writeHead(403); res.end(); });
   proxy.on('connect', (req, socket, head) => {
-    if (req.url !== 'x.com:443') return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+    // Browsers can drop speculative tunnels before the response is written.
+    socket.on('error', error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') throw error;
+      socket.destroy();
+    });
+    if (req.url !== 'x.com:443' && req.url !== 'ordinary.example:443') return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head.length) socket.unshift(head);
     tls.emit('connection', socket);

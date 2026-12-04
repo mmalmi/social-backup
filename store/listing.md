@@ -10,7 +10,7 @@ Choose which of your X, Facebook and Instagram accounts to back up. Social Backu
 
 When you turn on backup for a social profile, Social Backup can automatically sign and publish confirmed public posts to your Nostr relays and upload public media to your chosen servers. Private or unverified captures stay in your browser and can be exported. Creating a new Nostr profile publishes your chosen name and public key. A public key alone gives you read-only access.
 
-You can use the same Nostr profile to approve sign-ins and signatures on websites, open supported archive images, link your X account, or find people you follow on X. Optional Bitcoin tips on X use Lightning. Turn them on in Sources to see tip buttons. Scrolling matches accounts on your device. Opening a tip checks the X proof and looks up the current Lightning address. Pay a preset or custom amount using a Lightning wallet or the optional local Cashu wallet. For one-click tips on posts, check the default amount box in the Cashu tip menu. Hold the flower for other amounts and payment methods. The flower shows your settled tips. All backup features are free.
+You can use the same Nostr profile to approve sign-ins and signatures on websites, link your X account, or find people you follow on X. Optional Bitcoin tips on X use Lightning. Turn them on in Sources to see tip buttons. Scrolling matches accounts on your device. Opening a tip checks the X proof and looks up the current Lightning address. Pay a preset or custom amount using a Lightning wallet or the optional local Cashu wallet. For one-click tips on posts, check the default amount box in the Cashu tip menu. Hold the flower for other amounts and payment methods. The flower shows your settled tips. All backup features are free.
 
 ## Listing fields
 
@@ -46,7 +46,7 @@ Permission justifications:
 - unlimitedStorage: the user's archive contains photos, videos and indexed event blocks that can exceed browser quotas.
 - alarms: resume queued deliveries, sync the archive and refresh the optional identity directory when due.
 - scripting: attach the packaged capture script to already-open supported profile tabs on installation.
-- HTTPS site access: users choose Nostr clients, servers and media origins. Supported profiles supply archive content. The packaged signing provider serves approved site requests, and the media helper resolves archive images on pages. HTTP loopback access supports local media servers.
+- HTTPS site access: users choose Nostr clients, servers and media origins. Supported profiles supply archive content. Other HTTPS pages can request sign-in or a signature through the packaged Nostr provider. HTTP loopback access supports local media servers.
 
 ## Firefox fields
 

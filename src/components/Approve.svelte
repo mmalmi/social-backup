@@ -18,7 +18,8 @@
   const event = $derived(request?.event);
   const isPost = $derived(event?.kind === 1 && !!event.content.trim());
   const title = $derived(
-    !request ? 'Review request' : isPost ? 'Allow this website to use this post?' : event ? 'Approve this request?' : 'Allow website login?',
+    !request ? 'Review request' : request.http ? 'Authorize this HTTP request?' :
+      isPost ? 'Allow this website to use this post?' : event ? 'Approve this request?' : 'Allow website login?',
   );
   // Show invisible direction and spacing characters so a request cannot hide its real content.
   const details = $derived(
@@ -49,6 +50,9 @@
     {#if event}wants to sign as {npubEncode(request.pubkey)}.{:else}wants your public key to sign you in.{/if}
   </p>
 {/if}
+{#if request?.http}
+  <p id="httpRequest"><strong>{request.http.method}</strong> <bdi>{request.http.url}</bdi></p>
+{/if}
 <p id="postPreview" hidden={!isPost}>{isPost ? event?.content : ''}</p>
 <details id="requestDetails" hidden={!event} open={!!event}>
   <summary>Request details{event ? ' · ' + permissionLabel(event.kind) : ''}</summary>
@@ -68,6 +72,8 @@
     <button id="deny" class="secondary" disabled={deciding} onclick={() => decide(false, 'once')}>Decline</button>
     <button id="allow" disabled={deciding} onclick={() => decide(true, 'once')}>Allow once</button>
   </div>
+{/if}
+{#if request && !request.http?.requireOnce}
   <section aria-labelledby="rememberTitle" class="rememberChoices">
     <h2 id="rememberTitle">Remember for this site</h2>
     {#if event}
@@ -78,6 +84,6 @@
       {@render rule('kind', 'Logins')}
     {/if}
     {@render rule('site', 'All operations')}
-    <p class="hint" id="siteScopeHint">“All operations” includes login and every signature, even profile changes and deletions. It replaces this site’s earlier choices.</p>
+    <p class="hint" id="siteScopeHint">“All operations” includes login, profile changes and deletions. It replaces this site’s earlier choices. HTTP requests require fresh approval except for GET and HEAD requests to this site.</p>
   </section>
 {/if}

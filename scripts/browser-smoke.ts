@@ -137,7 +137,17 @@ try {
     }
     throw Error('Timed out waiting for ' + label);
   }
+  await go('https://ordinary.example/');
+  assert.deepEqual(await js('return Object.keys(window.nostr).sort()'), ['getPublicKey', 'signEvent']);
+  assert.equal(await js('return typeof document.querySelector("iframe").contentWindow.nostr'), 'undefined');
   await go(options);
+  const scripts = await js('return (globalThis.browser ?? chrome).runtime.getManifest().content_scripts');
+  assert.ok(Array.isArray(scripts));
+  const globalScripts = scripts.filter(entry => entry.matches.includes('https://*/*'));
+  assert.deepEqual(globalScripts.flatMap(entry => entry.js).sort(), ['bridge.js', 'provider.js']);
+  assert.ok(globalScripts.every(entry => !entry.all_frames));
+  const grants = await js("return (globalThis.browser ?? chrome).storage.session.get(null).then(items => Object.keys(items).filter(key => key.startsWith('grant-')))");
+  assert.deepEqual(grants, []);
   await waitFor(
     () => js("return document.querySelector('#onboarding')?.hidden === false"),
     'options page ready',
@@ -239,7 +249,7 @@ try {
   }
   console.log(
     browser +
-      ' passed: installed extension, read X follows, imported a note, captured one own X post, received relay OK and opened the wallet.',
+      ' passed: verified passive signer on an ordinary HTTPS page, read X follows, imported a note, captured one own X post, received relay OK and opened the wallet.',
   );
 } finally {
   socket?.close();

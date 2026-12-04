@@ -53,7 +53,38 @@ export function mediaServers(conf: {blossomServer?: string; blossomServers?: str
 
 export function publicMediaURL(value: string) {
   const url = httpsURL(value);
-  return !!url && !isLoopback(url);
+  if (!url) return false;
+  // URL normalizes IP literals, including alternate IPv4 spellings and IPv4-mapped IPv6.
+  const host = url.hostname.replace(/\.+$/, '');
+  if (host.startsWith('[')) {
+    // Global unicast only. Exclude special-use, documentation and transition prefixes.
+    const [a, b] = host.slice(1, -1).split(':').map(part => parseInt(part || '0', 16));
+    return a >= 0x2000 && a < 0x4000 && a !== 0x2002 &&
+      !(a === 0x2001 && (b < 0x200 || b === 0xdb8)) && !(a === 0x3fff && b < 0x1000);
+  }
+  if (/^[\d.]+$/.test(host)) {
+    const [a, b, c] = host.split('.').map(Number);
+    return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b < 32) || (a === 192 && (b === 168 ||
+        (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) ||
+      (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+      (a === 203 && b === 0 && c === 113));
+  }
+  return host.includes('.') && !/(?:^|\.)(?:localhost|local|localdomain|internal|intranet|lan|home|corp|arpa)$/.test(host);
+}
+
+/** Public file sources and the exact local mirrors chosen by the user are eligible for requests. */
+export function mediaLocation(value: string, servers: readonly string[]) {
+  if (!URL.canParse(value)) return;
+  const url = new URL(value);
+  if (publicMediaURL(value) || (servers.includes(url.origin) && !url.username && !url.password &&
+      (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url))))) return url;
+}
+
+export function blossomCopyURL(value: string, server: string, hash: string) {
+  const url = mediaLocation(value, [server]);
+  return !!url && blossomHash(url) === hash;
 }
 
 // Record signed metadata before looking at bare URLs so a content link cannot

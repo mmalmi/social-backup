@@ -6,8 +6,8 @@ import { sha256 } from '@hashtree/core';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { unzipSync, strFromU8 } from 'fflate';
 import { append, dump, openArchive, saveSocialCaptures, stagePosts } from '../src/archive.ts';
-import { backupMedia, checkMediaSource, readMediaFile, putBlossom, reconcileMediaRefs } from '../src/media-files.ts';
-import { mediaReferences } from '../src/media-refs.ts';
+import { backupMedia, checkMediaSource, openMediaBlocks, readMediaFile, putBlossom, reconcileMediaRefs, storeDownloadedFile } from '../src/media-files.ts';
+import { mediaReferences, publicMediaURL } from '../src/media-refs.ts';
 import { deliverBlossom, queueBlossom } from '../src/blossom-sync.ts';
 import { shareableMediaHashes } from '../src/legacy-x.ts';
 import { hex } from '../src/model.ts';
@@ -48,6 +48,7 @@ test('a draft keeps an uploader’s URL verbatim and checks only the headers of 
         assert.equal(init?.method, 'HEAD');
         assert.equal(init.credentials, 'omit');
         assert.equal(init.referrerPolicy, 'no-referrer');
+        assert.equal(init.redirect, 'error');
         checks++;
         return new Response(null, { headers: { 'content-length': String(checks === 1 ? 12 : body.length) } });
       },
@@ -68,6 +69,85 @@ test('a draft keeps an uploader’s URL verbatim and checks only the headers of 
     await queueBlossom(db, [digest], [server, mirror], { forPost: true });
     await run();
     assert.equal(checks, 2);
+  } finally { db.close(); }
+});
+test('X image uploads recheck the public draft and cancel an active request when it becomes private', async () => {
+  const db = await openArchive(crypto.randomUUID()), blocks = openMediaBlocks(db);
+  const server = 'https://backup.example', source = 'https://pbs.twimg.com/media/photo';
+  const post = { author: 'alice', id: '123', time: 1234, visibility: 'public' as const, text: source };
+  const controller = new AbortController();
+  try {
+    await storeDownloadedFile(db, blocks, { bytes: body, hash: digest, mime: 'image/jpeg' });
+    await db.put('xMedia', { server, hash: digest }, source);
+    await stagePosts(db, [post]);
+    await queueBlossom(db, [digest], [server], { forPost: true });
+
+    let signatures = 0, requests = 0;
+    await deliverBlossom(db, [server], {
+      captureHandle: post.author, signal: controller.signal,
+      authorize: async () => {
+        signatures++;
+        await stagePosts(db, [{ ...post, visibility: 'unknown' }]);
+        return event('upload');
+      },
+      fetcher: async () => { requests++; return new Response(); },
+    });
+    assert.equal(signatures, 1);
+    assert.equal(requests, 0);
+
+    await stagePosts(db, [post]);
+    let activeRequestAborted = false;
+    await assert.rejects(deliverBlossom(db, [server], {
+      captureHandle: post.author, signal: controller.signal, authorize: async () => event('upload'),
+      fetcher: async (_url, init) => {
+        requests++;
+        assert.equal(init?.method, 'PUT');
+        await stagePosts(db, [{ ...post, visibility: 'private' }], () => controller.abort());
+        activeRequestAborted = init.signal?.aborted === true;
+        init.signal?.throwIfAborted();
+        return new Response();
+      },
+    }), { name: 'AbortError' });
+    assert.equal(requests, 1);
+    assert.equal(activeRequestAborted, true);
+    assert.equal((await db.get('blossomOutbox', [digest, server]))?.attempts, 0);
+    assert.deepEqual((await db.get('mediaFiles', digest))?.copies, []);
+    let repeated = false;
+    await stagePosts(db, [{ ...post, visibility: 'private' }], () => { repeated = true; });
+    assert.equal(repeated, false);
+  } finally { blocks.close(); db.close(); }
+});
+test('public receipts exclude local destinations and a configured private mirror retains its own receipt', async () => {
+  const server = 'https://backup.example', local = 'https://storage.local', auth = event('upload');
+  for (const origin of ['https://localhost.', 'https://printer', local, 'https://nas.home.arpa',
+    'https://127.1', 'https://10.1.2.3', 'https://172.31.0.1', 'https://192.168.1.1',
+    'https://169.254.1.2', 'https://[fd00::1]', 'https://[fe80::1]', 'https://[::ffff:7f00:1]']) {
+    const url = origin + '/' + digest + '.jpg';
+    assert.equal(publicMediaURL(url), false, origin);
+    await assert.rejects(putBlossom(server, digest, body, 'image/jpeg', auth, async () =>
+      Response.json({ url, sha256: digest, size: body.length })), /mismatched file/);
+  }
+  const url = local + '/' + digest + '.jpg';
+  assert.equal(await putBlossom(local, digest, body, 'image/jpeg', auth, async () =>
+    Response.json({ url, sha256: digest, size: body.length })), url);
+  assert.equal(publicMediaURL('https://[2606:4700:4700::1111]/'), true);
+});
+test('restoring an archived local receipt requires that mirror in settings', async () => {
+  const db = await openArchive(crypto.randomUUID()), server = 'https://storage.local', url = server + '/' + digest + '.jpg';
+  const note = event(url);
+  try {
+    await append(db, [{ event: note }], pubkey);
+    const calls: string[] = [];
+    const fetcher: typeof fetch = async (input, init) => {
+      calls.push(String(input));
+      assert.equal(init?.redirect, 'error');
+      return new Response(body, { headers: { 'content-type': 'image/jpeg' } });
+    };
+    assert.equal((await backupMedia(db, { fetcher })).saved, 0);
+    assert.deepEqual(calls, []);
+    assert.equal((await backupMedia(db, { servers: [server], fetcher })).saved, 1);
+    assert.deepEqual(calls, [url]);
+    assert.equal((await db.get('mediaFiles', digest))?.copyUrls?.[server], url);
   } finally { db.close(); }
 });
 test('a generic HEAD copy gets an uploader-specific receipt and reuses it after restart without a download', async () => {
@@ -91,7 +171,9 @@ test('a generic HEAD copy gets an uploader-specific receipt and reuses it after 
     await append(db, [{ event: event(photo, [imeta]) }], pubkey);
     await backupMedia(db, { fetcher: async () => new Response(body, { headers: { 'Content-Type': 'image/jpeg' } }) });
     const file = (await db.get('mediaFiles', digest))!;
-    await db.put('mediaFiles', { ...file, copies: [server], copyUrls: { [server]: generic } });
+    // Older versions could also save a local address as a public post URL.
+    await db.put('mediaFiles', { ...file, copies: [server], copyUrls: { [server]: generic },
+      postUrls: { [server]: 'https://storage.local/' + digest + '.jpg' } });
     await db.put('xMedia', { hash: digest, server, url: generic }, source);
     await stagePosts(db, [post]);
     await queue(); await deliver();

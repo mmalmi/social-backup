@@ -1,12 +1,16 @@
 import type { Archive, BlossomDelivery, MediaFile, Settings } from './types.ts';
 import { errorMessage } from './types.ts';
-import { openMediaBlocks, putBlossom, readMediaFile, withBlossomCopy, BlossomResponseError } from './media-files.ts';
+import { accountFetch, openMediaBlocks, putBlossom, readMediaFile, withBlossomCopy, BlossomResponseError } from './media-files.ts';
 import { xImageURLs, publicCopyURL } from './capture-media.ts';
 import { activeVideoRefs } from './capture-videos.ts';
-import { blossomHash, isBlossomFileURL, publicMediaURL } from './media-refs.ts';
+import { blossomCopyURL, blossomHash, isBlossomFileURL, publicMediaURL } from './media-refs.ts';
 import { getExtension } from 'nostr-tools/nipb7';
 import { shareableMediaHashes } from './legacy-x.ts';
 import type { Event } from 'nostr-tools/pure';
+
+function validPostURL(url: string | undefined, hash: string): url is string {
+  return !!url && publicCopyURL(url) && blossomHash(new URL(url)) === hash;
+}
 
 // Persist one intent per blob and destination. A manual sync rechecks past receipts.
 export async function queueBlossom(
@@ -23,7 +27,7 @@ export async function queueBlossom(
     const file = await tx.objectStore('mediaFiles').get(hash);
     if (!file) continue;
     for (const server of servers) {
-      const needsPostUrl = forPost && publicMediaURL(server) && !file.postUrls?.[server];
+      const needsPostUrl = forPost && publicMediaURL(server) && !validPostURL(file.postUrls?.[server], hash);
       if (!check && !needsPostUrl && file.copies.includes(server)) continue;
       const store = tx.objectStore('blossomOutbox');
       const old = await store.get([hash, server]);
@@ -51,6 +55,7 @@ function matchesFileHeaders(response: Response, file: MediaFile) {
 async function findCopy(db: Archive, file: MediaFile, server: string, fetcher: typeof fetch) {
   const canonical = new URL('/' + file.sha256, server).href;
   let preferred = file.copyUrls?.[server];
+  if (preferred && !blossomCopyURL(preferred, server, file.sha256)) preferred = undefined;
   if (!preferred) {
     const refs = await db.getAllFromIndex('mediaRefs', 'sha256', file.sha256);
     preferred = refs.find(ref => {
@@ -81,7 +86,7 @@ async function findCopy(db: Archive, file: MediaFile, server: string, fetcher: t
 // A successful HEAD on the generic /<hash> path is ambiguous in older archives.
 // Ask for the upload receipt when we have only that observation.
 function savedPostReceipt(file: MediaFile, row: BlossomDelivery, legacyReceipts: Map<string, string>) {
-  if (row.receipt) return row.receipt;
+  if (validPostURL(row.receipt, file.sha256)) return row.receipt;
   for (const cached of [file.copyUrls?.[row.server], legacyReceipts.get(row.server + '/' + file.sha256)]) {
     if (!cached || !publicCopyURL(cached)) continue;
     const url = new URL(cached);
@@ -99,7 +104,7 @@ async function verifyPostURL(file: MediaFile, receipt: string, fetcher: typeof f
   const imageType = /^image\/(bmp|heic|heif|jpg|tiff)$/i.exec(file.mime)?.[1];
   url.pathname += getExtension(file.mime) || (imageType ? '.' + imageType.toLowerCase() : '.bin');
   const response = await fetcher(url.href, { method: 'HEAD', credentials: 'omit', referrerPolicy: 'no-referrer',
-    cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(15000) });
   if (response.status !== 200) throw new BlossomResponseError('file link check', response);
   if (!matchesFileHeaders(response, file)) throw Error('The public media link returned unexpected file headers.');
   return url.href;
@@ -119,51 +124,62 @@ export async function deliverBlossom(
 ) {
   const pending = await db.getAll('blossomOutbox');
   if (!pending.length) return;
-  const allowed = await shareableMediaHashes(db);
-  // Public X drafts can upload before the signed note and its media references exist.
-  const drafts = await db.getAll('drafts');
-  const publicImages = new Set(
-    drafts
-      .filter(
-        (p) => !('source' in p) && p.author === options.captureHandle && p.visibility === 'public',
-      )
-      .flatMap((p) => xImageURLs(p.text)),
-  );
+  const fetcher = accountFetch(options.signal, options.fetcher);
+  // Keep the draft keys so upload eligibility can be rechecked without rescanning the archive.
+  const images = new Map<string, { key: string; url: string }[]>();
   const legacyReceipts = new Map<string, string>();
-  for (const url of publicImages) {
-    const receipt = await db.get('xMedia', url);
-    if (!receipt?.hash) continue;
-    allowed.add(receipt.hash);
-    if (receipt.url) legacyReceipts.set(receipt.server + '/' + receipt.hash, receipt.url);
+  if (options.captureHandle) {
+    const tx = db.transaction(['drafts', 'xMedia']);
+    for (const post of await tx.objectStore('drafts').getAll()) {
+      if ('source' in post || post.author !== options.captureHandle || post.visibility !== 'public') continue;
+      for (const url of xImageURLs(post.text)) {
+        const receipt = await tx.objectStore('xMedia').get(url);
+        if (!receipt?.hash) continue;
+        const sources = images.get(receipt.hash) ?? [];
+        sources.push({ key: 'x:' + post.id, url });
+        images.set(receipt.hash, sources);
+        if (receipt.url) legacyReceipts.set(receipt.server + '/' + receipt.hash, receipt.url);
+      }
+    }
+  }
+  async function eligible(row: BlossomDelivery) {
+    const refs = await db.getAllFromIndex('mediaRefs', 'sha256', row.hash);
+    if (row.capturedVideo) return !!options.settings && (await activeVideoRefs(db, options.settings, refs)).length > 0;
+    if ((await shareableMediaHashes(db, refs)).has(row.hash)) return true;
+    const tx = db.transaction(['drafts', 'xMedia']);
+    for (const { key, url } of images.get(row.hash) ?? []) {
+      const draft = await tx.objectStore('drafts').get(key);
+      if (draft && !('source' in draft) && draft.visibility === 'public' && draft.author === options.captureHandle &&
+          xImageURLs(draft.text).includes(url) && (await tx.objectStore('xMedia').get(url))?.hash === row.hash) return true;
+    }
+    return false;
   }
   const blocks = openMediaBlocks(db);
   async function deliver(row: BlossomDelivery) {
     const { hash, server } = row;
     const key: [string, string] = [hash, server];
     const file = await db.get('mediaFiles', hash);
-    if (!file || (!row.check && file.copies.includes(server) && (!row.forPost || file.postUrls?.[server]))) {
+    if (!file || (!row.check && file.copies.includes(server) && (!row.forPost || validPostURL(file.postUrls?.[server], hash)))) {
       await db.delete('blossomOutbox', key);
       return;
     }
-    if (!row.capturedVideo && !allowed.has(hash)) return;
     if ((row.retryAt ?? 0) > Date.now()) return;
     let url: string | undefined, postUrl: string | undefined;
     try {
       // Recheck the public draft or signed source after reading potentially large local files.
       // A retry can outlive a capture setting or an audience change.
-      const videoAllowed = async () => !!options.settings && (await activeVideoRefs(
-        db, options.settings, await db.getAllFromIndex('mediaRefs', 'sha256', hash),
-      )).length > 0;
-      if (row.capturedVideo && !await videoAllowed()) return;
+      if (!await eligible(row)) return;
       // An earlier PUT can have succeeded even when its response or local receipt was lost.
-      const forPost = row.forPost && !file.postUrls?.[server];
+      const forPost = row.forPost && !validPostURL(file.postUrls?.[server], hash);
       const copy = forPost
         ? { url: savedPostReceipt(file, row, legacyReceipts), missing: false }
-        : await findCopy(db, file, server, options.fetcher);
+        : await findCopy(db, file, server, fetcher);
       url = copy.url;
       // Some servers accept uploads but reject HEAD. Keep their existing receipt until a check confirms removal.
-      if (!forPost && !url && !copy.missing && file.copies.includes(server))
-        url = file.copyUrls?.[server] ?? new URL('/' + hash, server).href;
+      if (!forPost && !url && !copy.missing && file.copies.includes(server)) {
+        const saved = file.copyUrls?.[server];
+        url = saved && blossomCopyURL(saved, server, hash) ? saved : new URL('/' + hash, server).href;
+      }
       if (!url) {
         if (file.copies.includes(server) && copy.missing) {
           const tx = db.transaction('mediaFiles', 'readwrite');
@@ -179,16 +195,16 @@ export async function deliverBlossom(
         }
         const bytes = await readMediaFile(blocks, file);
         const auth = await options.authorize(hash, server);
-        if (row.capturedVideo && !await videoAllowed()) return;
+        if (!await eligible(row)) return;
         options.signal.throwIfAborted();
-        url = await putBlossom(server, hash, bytes, file.mime, auth, options.fetcher);
+        url = await putBlossom(server, hash, bytes, file.mime, auth, fetcher);
         if (publicMediaURL(server)) {
           if (!publicCopyURL(url)) throw Error('The media backup server returned an unusable public link.');
           if (!new URL(url).pathname.toLowerCase().endsWith('/' + hash)) postUrl = url;
           else if (forPost) row.receipt = url;
         }
       }
-      if (forPost && !postUrl) postUrl = await verifyPostURL(file, url, options.fetcher);
+      if (forPost && !postUrl) postUrl = await verifyPostURL(file, url, fetcher);
     } catch (error) {
       options.signal.throwIfAborted();
       const attempts = row.attempts + 1;
@@ -203,6 +219,7 @@ export async function deliverBlossom(
       await db.put('blossomOutbox', { ...row, attempts, retryAt, error: errorMessage(error) });
       return pause;
     }
+    options.signal.throwIfAborted();
     const tx = db.transaction(['mediaFiles', 'blossomOutbox'], 'readwrite');
     const current = await tx.objectStore('mediaFiles').get(hash);
     if (current)

@@ -1,9 +1,8 @@
-import { finalizeEvent } from 'nostr-tools/pure';
+import type { Event, EventTemplate } from 'nostr-tools/pure';
 import { createUploadAuth } from 'nostr-tools/nipb7';
-import { sha256 } from '@hashtree/core';
 import type { NewProfile } from './types.ts';
-import { putBlossom } from './media-files.ts';
-import { hex } from './model.ts';
+import { accountFetch, download, putBlossom } from './media-files.ts';
+import { publicMediaURL } from './media-refs.ts';
 
 const MAX_BYTES = 8 * 1048576;
 
@@ -24,23 +23,20 @@ function imageType(bytes: Uint8Array) {
   if (/^GIF8[79]a/.test(head)) return 'image/gif';
 }
 
-async function copyImage(value: string, key: Uint8Array, server: string, fetcher: typeof fetch) {
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password) throw Error('Unsupported image address.');
-  const response = await fetcher(url.href, {
-    credentials: 'omit',
-    referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok || Number(response.headers.get('content-length') ?? 0) > MAX_BYTES) throw Error('Image unavailable.');
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  const mime = bytes.byteLength <= MAX_BYTES && imageType(bytes);
+type Sign = (draft: EventTemplate) => Promise<Event>;
+
+async function copyImage(value: string, sign: Sign, server: string, signal: AbortSignal, fetcher: typeof fetch) {
+  if (!publicMediaURL(value)) throw Error('Unsupported image address.');
+  const { bytes, hash } = await download(value, undefined, MAX_BYTES, (input, options) =>
+    fetcher(input, { ...options, redirect: 'error', signal: AbortSignal.timeout(15000) }));
+  signal.throwIfAborted();
+  const mime = imageType(bytes);
   if (!mime) throw Error('Unsupported image.');
-  const hash = hex(await sha256(bytes));
-  const auth = await createUploadAuth(async (event) => finalizeEvent(event, key), hash, {
+  const auth = await createUploadAuth(sign, hash, {
     servers: server,
     expiration: Math.floor(Date.now() / 1000) + 300,
   });
+  signal.throwIfAborted();
   return putBlossom(server, hash, bytes, mime, auth, fetcher);
 }
 
@@ -48,18 +44,22 @@ async function copyImage(value: string, key: Uint8Array, server: string, fetcher
  * The profile with its own copies of its picture and banner on a Blossom server, so they outlast
  * the account they came from. A failed copy keeps a lasting link and drops an expiring one.
  */
-export async function withCopiedImages(profile: NewProfile, key: Uint8Array, server: string, fetcher: typeof fetch = fetch) {
+export async function withCopiedImages(profile: NewProfile, sign: Sign, server: string, signal: AbortSignal, fetcher: typeof fetch = fetch) {
+  signal.throwIfAborted();
   const next = { ...profile };
+  const request = accountFetch(signal, fetcher);
   await Promise.all(
     (['picture', 'banner'] as const).map(async (field) => {
       const value = next[field];
       if (!value) return;
       try {
-        next[field] = await copyImage(value, key, server, fetcher);
+        next[field] = await copyImage(value, sign, server, signal, request);
       } catch {
+        signal.throwIfAborted();
         if (expiringImage(value)) delete next[field];
       }
     }),
   );
+  signal.throwIfAborted();
   return next;
 }

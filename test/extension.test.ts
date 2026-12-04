@@ -19,7 +19,7 @@ import {
 import { nsecEncode, npubEncode, noteEncode, decode } from 'nostr-tools/nip19';
 import { NostrEventStore } from '@hashtree/nostr';
 import { hex } from '../src/model.ts';
-import { permissionDecision } from '../src/signer-storage.ts';
+import { permissionDecision, savePermission } from '../src/signer-storage.ts';
 import { readOnlyStore } from '../src/blocks.ts';
 import { append, openArchive, readRoot, stagePosts } from '../src/archive.ts';
 import { Reconciliation } from 'nostr-pubsub-reconcile';
@@ -412,6 +412,8 @@ test('the toolbar opens welcome when signed out and shows the backup popup for a
   assert.equal(popup.document.querySelector('#displayName')?.closest('a')?.getAttribute('href'), 'archive.html');
   assert.equal(pageElements(popup)('displayName').textContent, 'Alice Example');
   assert.equal(pageElements(popup)('profileMode').hidden, false);
+  assert.ok(popup.document.querySelector('#signedInProfile .iris-minidenticon'));
+  assert.equal(popup.document.querySelectorAll('#signedInProfile img[src^="http"]').length, 0);
   // Away from X, Facebook and Instagram the popup has no site line, only the size of the backup.
   assert.equal(pageElements(popup)('siteState').hidden, true);
   assert.match(pageElements(popup)('summary').textContent!, /^\d+ items? in your backup$/);
@@ -877,22 +879,21 @@ test('the extension injects window.nostr and the page signs a login event throug
     content: '',
   };
   winURL = undefined;
-  const trustedEvent = await site.eval('window.nostr.signEvent(' + JSON.stringify(login) + ')');
-  assert.ok(verifyEvent(structuredClone(trustedEvent)));
-  assert.equal(winURL, undefined);
-  await success('forgetPermissions', { account: pubkey, origin });
-  const pending: Promise<NostrEvent> = site.eval(
-    'window.nostr.signEvent(' + JSON.stringify(login) + ')',
-  );
+  const sign = (event: typeof login): Promise<NostrEvent> => site.eval('window.nostr.signEvent(' + JSON.stringify(event) + ')');
+  const pending = sign(login);
   await until(() => !!winURL);
   const review = await extensionPage(t, 'approve', undefined, approvalScreen().url);
-  await until(() => !!review.document.querySelector(trustSite));
+  await until(() => !!review.document.querySelector('#httpRequest'));
   assert.ok(pageElements(review)('origin').textContent.includes(origin));
+  assert.ok(pageElements(review)('httpRequest').textContent.includes('POST'));
+  assert.ok(pageElements(review)('httpRequest').textContent.includes(origin + '/login'));
   assert.deepEqual(JSON.parse(pageElements(review)('event').textContent), login);
   assert.equal(review.document.querySelector('select'), null);
   assert.equal(pageElements(review)('allow').textContent, 'Allow once');
-  assert.ok(review.document.querySelector('button[aria-label="Always allow website sign-ins"]'));
-  review.document.querySelector<HTMLButtonElement>('button[aria-label="Always allow all signatures"]')!.click();
+  assert.equal(review.document.querySelector('.rememberChoices'), null);
+  const prompt = approvalScreen();
+  assert.equal((await call('approval', { id: prompt.url.split('#')[1], decision: true, scope: 'kind' }, prompt)).ok, false);
+  pageElements(review)('allow').click();
   const signed = await pending;
   assert.equal(signed.pubkey, pubkey);
   assert.deepEqual(
@@ -901,6 +902,41 @@ test('the extension injects window.nostr and the page signs a login event throug
   );
   assert.ok(verifyEvent(structuredClone(signed)));
   assert.equal(await permissionDecision(pubkey, origin, 5), true);
+  // The old all-operations grant covers same-origin reads. Every write and cross-origin
+  // read still needs its own decision, even immediately after a one-off approval.
+  const read = { ...login, tags: [['u', origin + '/info'], ['method', 'GET']] };
+  winURL = undefined;
+  assert.ok(verifyEvent(structuredClone(await sign(read))));
+  assert.equal(winURL, undefined);
+  for (const fresh of [login, { ...read, tags: [['u', 'https://api.example/info'], ['method', 'GET']] }]) {
+    winURL = undefined;
+    const declined = assert.rejects(sign(fresh), /Request declined/);
+    await until(() => !!winURL);
+    const p = approvalScreen();
+    await success('approval', { id: p.url.split('#')[1], decision: false }, p);
+    await declined;
+  }
+  // Use the same stored record as an existing kind-27235 permission from an older version.
+  await savePermission(pubkey, origin, 'site', false);
+  await savePermission(pubkey, origin, 27235, true);
+  winURL = undefined;
+  assert.ok(verifyEvent(structuredClone(await sign({ ...read, tags: [['u', origin + '/info'], ['method', 'HEAD']] }))));
+  assert.equal(winURL, undefined);
+  const changed = assert.rejects(sign({ ...read, tags: [['u', origin + '/settings'], ['method', 'DELETE']] }), /Request declined/);
+  await until(() => !!winURL);
+  const changePrompt = approvalScreen();
+  await success('approval', { id: changePrompt.url.split('#')[1], decision: false }, changePrompt);
+  await changed;
+  for (const tags of [
+    [['method', 'GET']],
+    [...read.tags, ['method', 'POST']],
+    [...read.tags, ['u', 'https://other.example']],
+    [['method', 'GET'], ['u', 'relative']],
+  ]) {
+    winURL = undefined;
+    await assert.rejects(sign({ ...read, tags }), /HTTP authorization/);
+    assert.equal(winURL, undefined);
+  }
   await success('forgetPermissions', { account: pubkey, origin });
   await success('lock');
   await assert.rejects(site.eval('window.nostr.getPublicKey()'), /locked/);
@@ -2341,7 +2377,7 @@ test('the popup card shows a verified X account on Nostr with known followers, w
   const relay = fixtureRelay(url);
   for (const event of [
     finalizeEvent({ kind: 10011, created_at: 5, content: '', tags: [['i', 'twitter:carol', '88']] }, carol),
-    finalizeEvent({ kind: 0, created_at: 5, content: JSON.stringify({ name: 'carol', display_name: 'Carol', about: 'Gardener.\nWrites about bees.' }), tags: [] }, carol),
+    finalizeEvent({ kind: 0, created_at: 5, content: JSON.stringify({ name: 'carol', display_name: 'Carol', picture: 'https://images.example/carol.png', about: 'Gardener.\nWrites about bees.' }), tags: [] }, carol),
     finalizeEvent({ kind: 3, created_at: 4, content: '', tags: [['p', carolKey]] }, secret),
   ]) relay.stored.set(event.id, event);
   // A one-row follower table for Carol: her key's first 10 bytes, then 7.
@@ -2374,11 +2410,15 @@ test('the popup card shows a verified X account on Nostr with known followers, w
     assert.deepEqual(await success('nostrCard', { handle: 'Carol' }), {
       handle: 'carol',
       pubkey: carolKey,
-      profile: { name: 'carol', displayName: 'Carol', picture: undefined, about: 'Gardener.\nWrites about bees.' },
+      profile: { name: 'carol', displayName: 'Carol', picture: 'https://images.example/carol.png', about: 'Gardener.\nWrites about bees.' },
       followers: 7,
       following: true, // The independent directory refresh observed our signed follow list.
     });
     assert.equal(relay.reads.length, before);
+    t.mock.method(api.tabs, 'query', async () => [{ id: 1, url: 'https://x.com/carol' }]);
+    const popup = await extensionPage(t, 'popup');
+    await until(() => !!popup.document.querySelector('#nostrCard .iris-minidenticon'));
+    assert.equal(popup.document.querySelectorAll('#nostrCard img[src^="http"]').length, 0);
     // Following is an intentional public action, so it reads your follow list from relays first.
     await success('followOnNostr', { pubkeys: [carolKey] });
     assert.equal((await success('nostrCard', { handle: 'carol' }))?.following, true);
@@ -3485,5 +3525,39 @@ test('own publications add signed write relays by default and honor list changes
     await idle();
     db.close();
     await success('logout', { pubkey: owner });
+  }
+});
+
+test('locking or logging out cancels signup image transfers and leaves the original profile intact', async t => {
+  const picture = 'https://scontent.cdninstagram.com/cancel.jpg';
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+  for (const action of ['lock', 'logout'] as const) {
+    let activeSignal: AbortSignal | undefined;
+    let uploads = 0;
+    const fetch = t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== picture && String(input) !== DEFAULT_BLOSSOM_SERVER + '/upload') return new Response('', { status: 404 });
+      if (String(input) === picture && action === 'logout') return new Response(jpeg);
+      if (init?.method === 'PUT') uploads++;
+      const signal = init?.signal;
+      assert.ok(signal);
+      activeSignal = signal;
+      return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    });
+    await success('createProfile', {name: 'Alice', picture});
+    const { conf } = await success('status');
+    const db = await openArchive(conf.archiveName);
+    try {
+      await until(() => activeSignal);
+      await success(action, {pubkey: conf.pubkey});
+      assert.equal(activeSignal?.aborted, true);
+      assert.equal(uploads, action === 'lock' ? 0 : 1);
+      const profiles = (await db.getAll('events')).filter(event => event.kind === 0);
+      assert.equal(profiles.length, 1);
+      assert.equal(JSON.parse(profiles[0].content).picture, undefined);
+    } finally {
+      db.close();
+      if (action === 'lock') await success('logout', {pubkey: conf.pubkey});
+      fetch.mock.restore();
+    }
   }
 });

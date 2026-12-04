@@ -7,7 +7,7 @@ import { HashTree, sha256 } from '@hashtree/core';
 import { DexieStore } from '@hashtree/dexie';
 import { encodeAuthorizationHeader } from 'nostr-tools/nipb7';
 import { hex, unhex } from './model.ts';
-import { blossomHash, httpsURL, isBlossomFileURL, isLoopback, localMediaRef } from './media-refs.ts';
+import { blossomCopyURL, blossomHash, isBlossomFileURL, localMediaRef, mediaLocation } from './media-refs.ts';
 
 type Progress = (done: number, total: number) => void;
 interface DownloadOptions {
@@ -54,15 +54,11 @@ export async function reconcileMediaRefs(db: Archive, refs: MediaReference[], fi
 }
 
 export function mediaSourceURL(ref: MediaReference, servers: string[]) {
-  const source = httpsURL(ref.url);
+  const source = mediaLocation(ref.url, servers);
   if (source) return source.href;
   if (ref.url.startsWith('blossom:') && !ref.invalidHash && ref.expected) {
-    const server = ref.servers[0] ?? servers[0];
+    const server = [...ref.servers, ...servers].find(origin => mediaLocation(origin, servers));
     if (server) return new URL('/' + ref.expected, server).href;
-  }
-  if (URL.canParse(ref.url)) {
-    const url = new URL(ref.url);
-    if (url.protocol === 'http:' && !url.username && !url.password && isLoopback(url) && servers.includes(url.origin)) return url.href;
   }
 }
 
@@ -71,6 +67,7 @@ export async function checkMediaSource(db: Archive, ref: MediaReference, url: st
   let result: string;
   let response: Response | undefined;
   try {
+    if (!mediaLocation(url, servers)) throw Error('Choose a public file or a configured mirror.');
     response = await accountFetch(signal, fetcher)(url, { method: 'HEAD', credentials: 'omit', redirect: 'error',
       referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) });
     if (response.ok) result = response.headers.get('content-type')?.toLowerCase().includes('text/html')
@@ -141,6 +138,7 @@ export async function download(
   const response = await fetcher(url, {
     cache: retryHash ? 'reload' : expected ? 'force-cache' : 'default',
     credentials: 'omit',
+    redirect: 'error',
     referrerPolicy: 'no-referrer',
     signal: AbortSignal.timeout(90000),
   });
@@ -193,7 +191,7 @@ async function fetchAttachment(
   let cause: unknown;
   async function trySources(urls: string[]) {
     for (const url of urls) {
-      const source = httpsURL(url) ?? (URL.canParse(url) && servers?.includes(new URL(url).origin) && isLoopback(new URL(url)) ? new URL(url) : undefined);
+      const source = mediaLocation(url, servers ?? (server ? [server] : []));
       if (!source || tried.has(url)) continue;
       tried.add(url);
       try {
@@ -409,14 +407,11 @@ export async function putBlossom(
   });
   if (!res.ok) throw new BlossomResponseError('upload', res);
   const descriptor = await res.json();
-  const location = typeof descriptor?.url === 'string' && URL.canParse(descriptor.url) ? new URL(descriptor.url) : undefined;
-  const validLocation = location && (httpsURL(location.href) || (isLoopback(location) && location.origin === server && !location.username && !location.password));
   if (
-    !validLocation || !location ||
-    blossomHash(location) !== hash ||
+    typeof descriptor?.url !== 'string' || !blossomCopyURL(descriptor.url, server, hash) ||
     descriptor.sha256 !== hash ||
     descriptor.size !== bytes.byteLength
   )
     throw Error('The media backup server returned a mismatched file.');
-  return location.href;
+  return new URL(descriptor.url).href;
 }

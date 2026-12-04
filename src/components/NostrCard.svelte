@@ -31,7 +31,7 @@
 <section id="nostrCard" aria-label={'@' + card.handle + ' on Nostr'}>
   <div class="nostrCardTop">
     <a class="profile" {href} target="_blank" rel="noopener noreferrer" title="Open on Iris">
-      <span class="avatar"><Avatar pubkey={card.pubkey} picture={card.profile?.picture} {name} size={42} imgProxy={false} /></span>
+      <span class="avatar"><Avatar pubkey={card.pubkey} {name} size={42} imgProxy={false} /></span>
       <span class="profileText"><strong>{name}</strong><small>@{card.handle} on Nostr</small></span>
     </a>
     {#if canFollow}

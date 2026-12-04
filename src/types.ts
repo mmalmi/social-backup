@@ -260,6 +260,7 @@ export type ApprovalScope = 'once' | 'kind' | 'signing' | 'site';
 export interface Approval {
   origin: string;
   event?: EventTemplate;
+  http?: { method: string; url: string; requireOnce: boolean };
   pubkey: string;
 }
 export type SettingsForm = Omit<Settings, 'relays' | 'archiveName' | 'mediaMiB' | 'relayKinds'> & {
@@ -276,7 +277,6 @@ export interface Payloads extends WalletRPC {
   tipBalance: {};
   quickTip: {account: string; handle: string; pubkey: string; post: string; sats: number};
   tipMarks: { targets: {pubkey: string; post?: string}[] };
-  resolveImage: { url: string };
   status: {};
   /** A page asks for its settings and says how the backup of the user's own posts on it is going. */
   captureConfig: PageReport;
@@ -333,7 +333,6 @@ interface ActionResults extends WalletResults {
   tipBalance: number;
   quickTip: {state: 'opened' | 'already'};
   tipMarks: number[];
-  resolveImage: string;
   exportPrivateKey: string;
   listPermissions: { origin: string; kind: number; allow: boolean; label: string }[];
   status: Status;

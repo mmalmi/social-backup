@@ -2,7 +2,7 @@ import { build } from 'esbuild';
 import { svelte } from './svelte.ts';
 import { captureSites } from '../src/social.ts';
 import { siteIcon, type Level } from '../src/site-status.ts';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { zipSync } from 'fflate';
 
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
@@ -26,14 +26,12 @@ const common = {
     extension_pages: "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
   },
   content_scripts: [
-    { matches: ['https://*/*'], js: ['browser-helper.js'], run_at: 'document_start', all_frames: true },
     { matches: ['https://*/*'], js: ['bridge.js'], run_at: 'document_start' },
     { matches: ['https://*/*'], js: ['provider.js'], world: 'MAIN', run_at: 'document_start' },
     { matches: captureSites, js: ['content.js'], run_at: 'document_idle' }],
 };
 const bundles = await build({
   entryPoints: [
-    'src/browser-helper.ts',
     'src/background.ts',
     'src/provider.ts',
     'src/bridge.ts',
@@ -55,6 +53,7 @@ const bundles = await build({
 for (const target of ['chrome', 'firefox', 'safari']) {
   const dir = 'dist/' + target;
   await mkdir(dir, { recursive: true });
+  await rm(dir + '/browser-helper.js', { force: true });
   const manifest = {
     ...common,
     background:

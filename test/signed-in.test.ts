@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
-import { generateSecretKey } from 'nostr-tools/pure';
+import { finalizeEvent, generateSecretKey, type EventTemplate } from 'nostr-tools/pure';
 import { facebookViewer, instagramViewer, xProfileLink } from '../src/signed-in.ts';
 import { expiringImage, withCopiedImages } from '../src/profile-images.ts';
 
@@ -65,18 +65,40 @@ test('profile pictures are copied to Blossom, and expiring ones are dropped if t
       return Response.json({ url: 'https://blossom.example/' + hash + '.jpg', sha256: hash, size: jpeg.byteLength });
     }
     assert.equal(init?.credentials, 'omit');
+    assert.equal(init?.redirect, 'error');
     return new Response(jpeg, { headers: { 'content-type': 'image/jpeg' } });
   }) as typeof fetch;
   const key = generateSecretKey();
+  const sign = async (draft: EventTemplate) => finalizeEvent(draft, key);
+  const { signal } = new AbortController();
   const profile = { name: 'Alice', picture: 'https://pbs.twimg.com/profile_images/1/a_400x400.jpg', banner: 'https://scontent.cdninstagram.com/b.jpg' };
-  const copied = await withCopiedImages(profile, key, 'https://blossom.example', fetcher);
+  const copied = await withCopiedImages(profile, sign, 'https://blossom.example', signal, fetcher);
   assert.equal(uploads.length, 2);
   assert.match(copied.picture!, /^https:\/\/blossom\.example\/[0-9a-f]{64}\.jpg$/);
   assert.match(copied.banner!, /^https:\/\/blossom\.example\//);
   failUploads = true;
-  assert.deepEqual(await withCopiedImages(profile, key, 'https://blossom.example', fetcher), {
+  assert.deepEqual(await withCopiedImages(profile, sign, 'https://blossom.example', signal, fetcher), {
     name: 'Alice', picture: profile.picture,
   });
   assert.equal(expiringImage('https://instagram.fqlf1-2.fna.fbcdn.net/v/a.jpg'), true);
   assert.equal(expiringImage('https://pbs.twimg.com/a.jpg'), false);
+});
+
+test('signup stops reading an oversized image even when it has no Content-Length', async () => {
+  let cancelled = false, chunks = 0, signatures = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      chunks++;
+      controller.enqueue(new Uint8Array(1024 * 1024));
+      if (chunks === 12) controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const profile = { name: 'Alice', picture: 'https://scontent.cdninstagram.com/test.jpg' };
+  const copy = await withCopiedImages(profile, async () => { signatures++; throw Error('Unexpected signature'); },
+    'https://blossom.example', new AbortController().signal, async () => new Response(body));
+  assert.deepEqual(copy, { name: 'Alice' });
+  assert.equal(cancelled, true);
+  assert.equal(chunks, 9);
+  assert.equal(signatures, 0);
 });

@@ -27,10 +27,11 @@ export function editProfileDraft(base: Event | undefined, latest: Event | undefi
   return buildRawProfileDraft({ ...current, tags: tagSource?.tags ?? current.tags }, edits);
 }
 
-export function validatePublicProfile(draft: EventTemplate, activeSecret: string) {
+export function validatePublicProfile(draft: Pick<EventTemplate, 'content' | 'tags'>, activeSecret?: string) {
   const fields = readProfileFields(draft.content);
-  const publicData = JSON.stringify([fields, draft.tags]).toLowerCase();
-  if (publicData.includes('nsec1') || publicData.includes(activeSecret.toLowerCase()) ||
+  const publicData = JSON.stringify([fields, draft.tags])
+    .replace(/%([a-f\d]{2})/gi, (_, byte: string) => String.fromCharCode(parseInt(byte, 16))).toLowerCase();
+  if (publicData.includes('nsec1') || (activeSecret && publicData.includes(activeSecret.toLowerCase())) ||
       [fields.name, fields.display_name, fields.about].some(value => typeof value === 'string' && /[a-f0-9]{64}/i.test(value)))
     throw Error('Remove the secret key before publishing your public profile.');
 }

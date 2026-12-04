@@ -42,5 +42,13 @@ test('a new profile publishes only public details with web addresses', () => {
   assert.throws(() => profileContent({ name: '' }), /name/);
   assert.throws(() => profileContent({ name: 'Alice', about: 'nsec1' + 'q'.repeat(58) }), /secret key/);
   assert.throws(() => profileContent({ name: 'Alice', picture: 'http://a.example/p.png' }), /picture/);
+  assert.throws(() => profileContent({ name: 'Alice', banner: 'https://127.0.0.1/p.png' }), /banner/);
   assert.throws(() => profileContent({ name: 'Alice', website: 'javascript:alert(1)' }), /website/);
+  const activeSecret = 'a1'.repeat(32), mediaHash = 'b2'.repeat(32);
+  for (const field of ['website', 'picture', 'banner'] as const) {
+    for (const secret of ['nsec1abc', '%6Esec1abc', activeSecret])
+      assert.throws(() => profileContent({ name: 'Alice', [field]: 'https://a.example/' + secret }, activeSecret), /secret key/);
+    const url = 'https://a.example/' + mediaHash + '.jpg';
+    assert.equal(profileContent({ name: 'Alice', [field]: url }, activeSecret)[field], url);
+  }
 });

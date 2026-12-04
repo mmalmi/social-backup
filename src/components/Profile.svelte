@@ -9,7 +9,8 @@
     profile,
     readOnly = false,
     onopen,
-  }: { pubkey?: string; profile?: Profile; readOnly?: boolean; onopen?: () => void } = $props();
+    showPicture = true,
+  }: { pubkey?: string; profile?: Profile; readOnly?: boolean; onopen?: () => void; showPicture?: boolean } = $props();
 
   const name = $derived(profile?.displayName || 'Your profile');
   const handle = $derived(profile?.name && profile.name !== name ? '@' + profile.name : '');
@@ -31,7 +32,7 @@
 >
   <!-- The Iris avatar falls back to an identicon. Pictures load directly, not through an image proxy. -->
   <span class="avatar">
-    <Avatar {pubkey} picture={pubkey ? profile?.picture : undefined} name={name} size={42} imgProxy={false} />
+    <Avatar {pubkey} picture={pubkey && showPicture ? profile?.picture : undefined} name={name} size={42} imgProxy={false} />
   </span>
   <span class="profileText"
     ><strong id="displayName">{name}</strong><small id="profileIdentity" hidden={!handle}>{handle}</small><small

@@ -20,7 +20,6 @@ import { normalizeURL } from 'nostr-tools/utils';
 import type { Sender } from './platform.d.ts';
 import type { ImportOptions, ImportResult } from './relays.ts';
 import { errorMessage, type NewProfile } from './types.ts';
-import { imageDataURL, resolveImage } from './helper-images.ts';
 import { readCooldown, readPointer, readRoot } from './archive.ts';
 import { irisNoteURL, irisProfileURL } from './iris-links.ts';
 import { nsecEncode } from 'nostr-tools/nip19';
@@ -298,6 +297,7 @@ async function fetchMissingOriginals(signal: AbortSignal) {
 // Media transfers never hold the local writer or a relay pass.
 let mediaJob: Promise<void> | undefined,
   mediaController: AbortController | undefined,
+  profileImageController: AbortController | undefined,
   mediaAgain = false;
 function kickMedia() {
   if (changing) return;
@@ -321,6 +321,9 @@ function kickMedia() {
     });
 }
 async function processMedia(signal: AbortSignal) {
+  // A cancelled pass may have queued another run while capture or settings are being written.
+  await writes.idle();
+  signal.throwIfAborted();
   const conf = await settings();
   if (!conf.pubkey || !(await sessionKey())) return;
   const servers = mediaServers(conf);
@@ -359,7 +362,7 @@ async function processMedia(signal: AbortSignal) {
     await deliverBlossom(db, servers, {
       captureHandle: conf.capture ? conf.handle : undefined,
       settings: conf,
-      signal, fetcher: accountFetch(signal),
+      signal, fetcher: fetch,
       async authorize(hash, server) {
         const current = await settings(), key = await sessionKey();
         if (changing || current.pubkey !== conf.pubkey || !mediaServers(current).includes(server) ||
@@ -1045,6 +1048,7 @@ async function leave(msg: Message<'logout' | 'deleteAccount'>) {
       throw Error('Withdraw your wallet balance and finish pending payments before deleting this profile.');
     quoteController?.abort();
     mediaController?.abort();
+    profileImageController?.abort();
     indexController?.abort();
     await revokeSession();
     await saveKey();
@@ -1080,9 +1084,8 @@ function walletJob<T>(owner: string, action: () => Promise<T>) {
   return job.finally(() => walletJobs.delete(job));
 }
 
-let activeImageReads = 0;
 async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
-  if (sender.id !== api.runtime.id || ((sender.frameId ?? 0) > 0 && msg.type !== 'resolveImage'))
+  if (sender.id !== api.runtime.id || (sender.frameId ?? 0) > 0)
     throw Error('Untrusted sender.');
   if (sender.origin !== undefined) {
     const url = sender.url && new URL(sender.url);
@@ -1099,7 +1102,8 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
   const conf = await settings();
   const page = sender.url?.split('#')[0];
   const accountPage = page === api.runtime.getURL('archive.html');
-  const trustedPage = accountPage || (page === api.runtime.getURL('popup.html') && msg.type === 'status');
+  const trustedPage = accountPage || (page === api.runtime.getURL('popup.html') &&
+    ['status', 'nostrCard', 'followOnNostr'].includes(msg.type));
   if (changing && msg.type !== 'status' && msg.type !== 'captureConfig')
     throw Error('The active profile is changing. Try again.');
   if (msg.account !== undefined && msg.account !== conf.pubkey)
@@ -1154,24 +1158,12 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       } finally { db.close(); }
     });
   }
-  if (msg.type === 'resolveImage') {
-    if (sender.tab?.id === undefined || !sender.url?.startsWith('https://'))
-      throw Error('Expected a web page.');
-    if (activeImageReads >= 12) throw Error('Image reader busy.');
-    activeImageReads++;
-    try {
-      const bytes = await resolveImage(msg.url, conf);
-      if (changing || (await settings()).pubkey !== conf.pubkey) throw Error('The active profile changed.');
-      return imageDataURL(bytes);
-    } finally { activeImageReads--; }
-  }
   if (trustedPage && (msg.type === 'logout' || msg.type === 'deleteAccount'))
     return leave(msg);
   if (
     trustedPage &&
     (msg.type === 'login' || msg.type === 'unlock' || msg.type === 'createProfile')
   ) {
-    let copying: { key: Uint8Array; profile: NewProfile; published: NostrEvent } | undefined;
     await write(async () => {
       if (msg.type === 'createProfile' && (await settings()).pubkey)
         throw Error('Log out before creating a profile.');
@@ -1180,14 +1172,19 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       if (msg.type === 'createProfile') {
         const { name, about, picture, banner, website } = msg;
         const profile = { name, about, picture, banner, website }, key = generateSecretKey();
-        profileContent(profile);
+        profileContent(profile, hex(key));
         // Sign-up never waits on the network. Expiring pictures join the profile once copied.
         const lasting = (value?: string) => (value && !expiringImage(value) ? value : undefined);
         const published = await login(hex(key), { ...profile, picture: lasting(picture), banner: lasting(banner) });
-        if (published && (picture || banner)) copying = { key, profile, published };
+        if (published && (picture || banner)) {
+          const controller = new AbortController();
+          profileImageController = controller;
+          void copyProfileImages(profile, published, controller.signal).catch(() => {}).finally(() => {
+            if (profileImageController === controller) profileImageController = undefined;
+          });
+        }
       } else await login(msg.key);
     });
-    if (copying) void copyProfileImages(copying.key, copying.profile, copying.published).catch(() => {});
     if (msg.type === 'login') void keepPublishedXLink().catch(() => {});
     void kick();
     return;
@@ -1213,6 +1210,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
     mediaController?.abort();
     await walletJob(conf.pubkey, () => write(async () => {
       const next = await accountSettings(identity(msg.pubkey));
+      profileImageController?.abort();
       revokeQuickTips(conf.pubkey);
       await saveKey();
       await revokeSession();
@@ -1364,8 +1362,9 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         const active = network === 'x' ? current : current.social?.[network];
         if (current.pubkey !== conf.pubkey || !active?.capture || active.handle !== handle || !(await sessionKey()))
           throw Error('Capture settings changed.');
-        if (network === 'x') await stagePosts(db, verified);
-        else await saveSocialCaptures(db, verified as SocialCapture[]);
+        const cancelTransfers = () => mediaController?.abort();
+        if (network === 'x') await stagePosts(db, verified, cancelTransfers);
+        else await saveSocialCaptures(db, verified as SocialCapture[], cancelTransfers);
         await signDrafts(db);
       });
       if (proof) await updateXLink(db, conf, { handle, proof: proof.id });
@@ -1712,6 +1711,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       }
       case 'lock':
         mediaController?.abort();
+        profileImageController?.abort();
         indexController?.abort();
         await walletJob(conf.pubkey, () => write(async () => { revokeQuickTips(conf.pubkey); await saveKey(); await revokeSession(); }));
         return;
@@ -1970,12 +1970,19 @@ async function keepPublishedXLink() {
 
 // After sign-up, the profile's own copies of its pictures replace the original links, unless the
 // profile changed meanwhile. A copy that fails keeps a lasting link and leaves out an expiring one.
-async function copyProfileImages(key: Uint8Array, profile: NewProfile, published: NostrEvent) {
-  const copied = await withCopiedImages(profile, key, defaults.blossomServer!);
+async function copyProfileImages(profile: NewProfile, published: NostrEvent, signal: AbortSignal) {
+  async function sign(template: EventTemplate) {
+    const key = await sessionKey();
+    signal.throwIfAborted();
+    if (changing || !key || getPublicKey(unhex(key)) !== published.pubkey) throw Error('Unlock your profile first.');
+    if (template.kind === 0) validatePublicProfile(template, key);
+    return finalizeEvent(template, unhex(key));
+  }
+  const copied = await withCopiedImages(profile, sign, DEFAULT_BLOSSOM_SERVER, signal);
   const content: Record<string,string> = profileContent(copied);
-  const address = JSON.parse(published.content).lud16;
-  if (address) content.lud16 = address;
-  if (content.picture === JSON.parse(published.content).picture && content.banner === JSON.parse(published.content).banner) return;
+  const original = JSON.parse(published.content);
+  if (original.lud16) content.lud16 = original.lud16;
+  if (content.picture === original.picture && content.banner === original.banner) return;
   const conf = await settings();
   if (changing || conf.pubkey !== published.pubkey) return;
   const db = await openArchive(conf.archiveName);
@@ -1983,10 +1990,11 @@ async function copyProfileImages(key: Uint8Array, profile: NewProfile, published
     await write(async () => {
       const latest = (await archiveRouter(db, conf.pubkey).query([{ authors: [conf.pubkey], kinds: [0], limit: 1 }])).events[0]?.event;
       if (latest?.id !== published.id) return;
-      const event = finalizeEvent({
+      const event = await sign({
         kind: 0, tags: [], content: JSON.stringify(content),
         created_at: Math.max(Math.floor(Date.now() / 1000), published.created_at + 1),
-      }, key);
+      });
+      signal.throwIfAborted();
       await archiveRouter(db, conf.pubkey, publicationTargets(conf)).publish(event, localArchive);
     });
   } finally {

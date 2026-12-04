@@ -128,19 +128,21 @@ export function append(db: Archive, entries: Entry[], pubkey: string) {
   return new ArchiveEventBus(db, pubkey).publishBatch(entries);
 }
 
-export async function stagePosts(db: Archive, posts: Capture[]) {
+export async function stagePosts(db: Archive, posts: Capture[], onRestricted?: () => void) {
   const tx = db.transaction(['sources', 'drafts', 'localCaptures', 'heldEvents', 'outbox', 'meta', 'xMatches', 'mediaRefs', 'mediaFiles'], 'readwrite');
   for (const post of posts) {
     const key = 'x:' + post.id;
     await rememberVideos(tx, key, post);
     const id = await tx.objectStore('sources').get(key);
     if (id && post.visibility === 'private' && !await tx.objectStore('xMatches').getKey(key)) {
+      if (onRestricted && !await tx.objectStore('heldEvents').getKey(id)) onRestricted();
       await holdCapture(tx, id, key);
     } else if (id && !(await tx.objectStore('heldEvents').getKey(id))) continue;
     if (post.visibility === 'public') {
       await tx.objectStore('localCaptures').delete(key);
       await tx.objectStore('drafts').put(post, key);
     } else {
+      if (onRestricted && await tx.objectStore('drafts').getKey(key)) onRestricted();
       await tx.objectStore('drafts').delete(key);
       await tx.objectStore('localCaptures').put(post, key);
     }
@@ -177,7 +179,7 @@ async function holdCapture(
   if (pointer?.pending.length) await meta.put({ ...pointer, pending: [] }, 'indexPointer');
 }
 
-export async function saveSocialCaptures(db: Archive, posts: SocialCapture[]) {
+export async function saveSocialCaptures(db: Archive, posts: SocialCapture[], onRestricted?: () => void) {
   const tx = db.transaction(['localCaptures', 'mediaRefs', 'mediaFiles', 'sources', 'drafts', 'heldEvents', 'outbox', 'meta'], 'readwrite');
   for (const post of posts) {
     const key = post.source + ':' + post.id;
@@ -186,11 +188,15 @@ export async function saveSocialCaptures(db: Archive, posts: SocialCapture[]) {
     await rememberVideos(tx, key, post);
     const eventId = await tx.objectStore('sources').get(key);
     if (eventId && post.visibility === 'private') {
+      if (onRestricted && !await tx.objectStore('heldEvents').getKey(eventId)) onRestricted();
       await holdCapture(tx, eventId, key);
     } else if (eventId && !await tx.objectStore('heldEvents').getKey(eventId)) continue;
     await tx.objectStore('localCaptures').put(post, key);
     if (post.visibility === 'public') await tx.objectStore('drafts').put(post, key);
-    else await tx.objectStore('drafts').delete(key);
+    else {
+      if (previous?.visibility === 'public') onRestricted?.();
+      await tx.objectStore('drafts').delete(key);
+    }
     for (const url of new Set([...(post.media ?? []), ...(post.posters ?? [])])) {
       const refs = tx.objectStore('mediaRefs');
       if (!await refs.getKey([key, url])) await refs.put({

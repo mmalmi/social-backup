@@ -1,6 +1,6 @@
 {
   "name": "social-backup",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "homepage": "https://socialbackup.org/",
   "private": true,
   "license": "MIT",
@@ -49,10 +49,10 @@
     "@types/ws": "8.18.2",
     "esbuild": "0.28.1",
     "fake-indexeddb": "6.2.5",
-    "happy-dom": "20.14.6",
+    "happy-dom": "21.0.4",
     "svelte-check": "4.7.7",
     "typescript": "5.9.3",
-    "ws": "8.21.1"
+    "ws": "8.23.1"
   },
   "pnpm": {
     "overrides": {
