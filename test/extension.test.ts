@@ -378,7 +378,7 @@ test('the toolbar opens welcome when signed out and shows the backup popup for a
   assert.equal((await success('status')).conf.relaySync, true);
   assert.equal(id('relaySummary').textContent, `Choose relays (${DEFAULT_RELAYS.length} selected)`);
   assert.equal(page.document.querySelector('nav a[href="#settings"]'), null);
-  const irisProfile = 'https://iris.to/' + npubEncode(owner);
+  const irisProfile = 'https://social.iris.to/' + npubEncode(owner);
   assert.equal(id('signedInProfile').getAttribute('href'), irisProfile);
   assert.equal(id('signedInProfile').getAttribute('target'), '_blank');
   assert.equal(id('displayName').textContent, 'Alice Example');
@@ -1668,7 +1668,7 @@ test('X captures sign locally even while the previous delivery has no reply', as
     tabURLs.length = 0;
     assert.equal(await success('openSaved', { id: '3' }, home), true);
     assert.equal(await success('openSaved', { id: '9' }, home), false);
-    assert.deepEqual(tabURLs, ['https://iris.to/' + noteEncode(third)]);
+    assert.deepEqual(tabURLs, ['https://social.iris.to/' + noteEncode(third)]);
     assert.equal((await call('openSaved', { id: 'x:1' }, home)).ok, false);
     assert.equal((await call('savedPosts', { ids: ['x:1'] }, home)).ok, false);
     assert.equal((await call('savedPosts', { ids: ['1'] }, { ...x, url: 'https://elsewhere.example/', tab: { id: 2, url: 'https://elsewhere.example/' } })).ok, false);
@@ -3009,7 +3009,7 @@ test('social profile backup only signs server-confirmed posts and keeps restrict
       assert.deepEqual(new Set(events.map(event => event.tags.find(tag => tag[0] === 'r')?.[1])),
         new Set([posts[0].url, other.url]));
       assert.equal(await db.count('drafts'), 0);
-      assert.deepEqual(tabURLs, ['https://iris.to/' + noteEncode((await db.get('sources', 'instagram:Public123'))!)]);
+      assert.deepEqual(tabURLs, ['https://social.iris.to/' + noteEncode((await db.get('sources', 'instagram:Public123'))!)]);
       await success('capture', { posts: [instagram('Public123', 'private')] }, ig);
       assert.equal((await db.get('localCaptures', 'instagram:Public123'))?.visibility, 'private');
       assert.equal(await queueBroadcast(db, conf), 1);
@@ -3334,4 +3334,79 @@ test('profile edits merge concurrent fields, retain signed versions and recover 
     assert.equal(restored.content, partial.content);
     assert.equal(verifyEvent(restored), true);
   } finally { await idle(); await success('logout', {pubkey: account}); }
+});
+
+test('follow-list flowers look up locally on each platform and open only a current, independently proved profile', async t => {
+  const ownerKey = generateSecretKey(), owner = getPublicKey(ownerKey);
+  const person = generateSecretKey(), key = getPublicKey(person);
+  const relayURL = 'wss://follow-list.example/', relay = fixtureRelay(relayURL);
+  const slowURL = 'wss://slow-follow-list.example/';
+  const held = Promise.withResolvers<void>();
+  fixtureRelay(slowURL).holdRead = held.promise;
+  const identity = finalizeEvent({ kind: 10011, created_at: 5, content: '', tags: [
+    ['i', 'twitter:alice', '123'], ['i', 'facebook:alice', '456'], ['i', 'instagram:alice.ig', 'Picture1'],
+  ] }, person);
+  relay.stored.set(identity.id, identity);
+  const ig = 'https://www.instagram.com', post = ig + '/p/Picture1/';
+  const fb = 'https://www.facebook.com/alice/posts/456';
+  const fetched: string[] = [];
+  let caption = 'Verifying my Nostr key ' + npubEncode(key);
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    fetched.push(url);
+    assert.equal(init?.credentials, 'omit');
+    if (url.startsWith('https://x.com/')) return publicTweet(input, caption);
+    if (url.startsWith('https://www.facebook.com/plugins/post.php?')) {
+      assert.equal(new URL(url).searchParams.get('href'), fb);
+      return publicFacebookFixture(fb, caption);
+    }
+    assert.ok(url === post || url === post + 'embed/captioned/');
+    const body = url === post ? '<link rel="canonical" href="' + post + '"><meta property="og:url" content="' + post +
+      '"><meta property="og:type" content="article"><meta property="article:published_time" content="2020-09-13T12:26:42Z">' :
+      '<div class="Embed" data-permalink="' + post + '" data-media-type="GraphImage"><div class="Header"><a class="Username" href="' +
+      ig + '/alice.ig/"></a></div><div class="Caption"><a class="CaptionUsername" href="' + ig + '/alice.ig/"></a>' + caption +
+      '</div><div class="Content"><a class="EmbeddedMedia" href="' + post + '"><img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/a.jpg"></a></div></div>';
+    const response = new Response('<!doctype html><html><body>' + body + '</body></html>', { headers: { 'content-type': 'text/html' } });
+    Object.defineProperty(response, 'url', { value: url });
+    return response;
+  });
+  await success('login', { key: nsecEncode(ownerKey) });
+  try {
+    await success('settings', { pubkey: owner, handle: '', capture: false, relays: relayURL + '\n' + slowURL, relaySync: false });
+    const db = await openArchive('nostr-backup-' + owner);
+    const { saveDirectory } = await import('../src/x-directory.ts');
+    await saveDirectory(db, [identity]);
+    db.close();
+    const navigating = { ...x, tab: { id: 8, url: 'https://www.facebook.com/' } };
+    assert.deepEqual(await success('followTargets', { handles: ['alice'] }, navigating), ['alice']);
+    assert.equal((await call('openFollowProfile', { handle: 'alice' }, navigating)).ok, false);
+    for (const [url, handle] of [['https://x.com/me/following', 'alice'], ['https://www.facebook.com/me/friends', 'alice'],
+      [ig + '/me/following/', 'alice.ig']]) {
+      const sender = { ...x, url, tab: { id: 8, url } };
+      const reads = relay.reads.length, requests = fetched.length, tabs = tabURLs.length;
+      assert.deepEqual(await success('followTargets', { handles: [handle, 'nomatch'] }, sender), [handle]);
+      assert.deepEqual([relay.reads.length, fetched.length], [reads, requests]);
+      const opened = await Promise.race([call('openFollowProfile', { handle }, sender), delay(2500, undefined, { ref: false })]);
+      assert.ok(opened, 'A slow relay held up the verified profile');
+      assert.ok(opened.ok, url + ' ' + JSON.stringify(opened));
+      assert.equal(tabURLs.length, tabs + 1);
+      assert.equal(tabURLs.at(-1), 'https://social.iris.to/' + npubEncode(key));
+      assert.ok(relay.reads.length > reads && fetched.length > requests);
+    }
+    const sender = { ...x, url: fb, tab: { id: 8, url: fb } };
+    const tabs = tabURLs.length;
+    caption = 'Verifying my Nostr key ' + npubEncode(owner);
+    assert.equal((await call('openFollowProfile', { handle: 'alice' }, sender)).ok, false);
+    const revoked = finalizeEvent({ kind: 10011, created_at: 6, tags: [], content: '' }, person);
+    relay.stored.set(revoked.id, revoked);
+    const requests = fetched.length;
+    assert.equal((await call('openFollowProfile', { handle: 'alice' }, sender)).ok, false);
+    assert.equal(fetched.length, requests);
+    assert.deepEqual(await success('followTargets', { handles: ['alice'] }, sender), []);
+    assert.equal(tabURLs.length, tabs);
+  } finally {
+    held.resolve();
+    await idle();
+    await success('logout', { pubkey: owner });
+  }
 });

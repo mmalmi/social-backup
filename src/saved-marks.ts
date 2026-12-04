@@ -1,5 +1,5 @@
 import type { SocialNetwork } from './types.ts';
-import { FLOWER } from './x-tip-buttons.ts';
+import { FLOWER } from './flower.ts';
 import { articlePost, postArticles } from './x.ts';
 import { instagramPostLinks } from './instagram.ts';
 import { facebookPostLinks } from './facebook.ts';

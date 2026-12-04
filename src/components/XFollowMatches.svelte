@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { XMatch } from '../x-identity.ts';
-  import { npubEncode } from 'nostr-tools/nip19';
+  import { irisProfileURL } from '../iris-links.ts';
   import { notice, send } from '../ui.ts';
   import { app } from './page.svelte.ts';
 
@@ -108,7 +108,7 @@
         {#each shown as match (match.pubkey)}
           <li>
             <input type="checkbox" aria-label={'Select @' + match.handle} bind:checked={chosen[match.pubkey]} disabled={followed.has(match.pubkey) || following} />
-            <a href={'https://iris.to/' + npubEncode(match.pubkey)} target="_blank" rel="noopener noreferrer" title="View Nostr profile">
+            <a href={irisProfileURL(match.pubkey)} target="_blank" rel="noopener noreferrer" title="View Nostr profile">
               <span>{match.name || match.handle}</span><small>@{match.handle}</small>
             </a>
             {#if followed.has(match.pubkey)}<small class="matchFollowing">Following</small>{/if}

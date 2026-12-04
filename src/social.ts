@@ -20,6 +20,10 @@ export function socialProfile(network: SocialNetwork, url: string) {
   return network === 'instagram' ? instagramProfile(url) : facebookProfile(url);
 }
 
+export function isSocialHandle(network: SocialNetwork, handle: string) {
+  return !!handle && socialProfile(network, 'https://www.' + network + '.com/' + handle + '/') === handle;
+}
+
 export function socialSettings(input: Settings['social'], previous: Settings['social'] = {}) {
   if (input === undefined) return previous;
   const result: Settings['social'] = { ...previous };
@@ -27,7 +31,7 @@ export function socialSettings(input: Settings['social'], previous: Settings['so
     const value = input[network];
     if (value === undefined) continue;
     const handle = value.handle.trim().replace(/^@/, '').toLowerCase();
-    if (handle && socialProfile(network, 'https://www.' + network + '.com/' + handle + '/') !== handle)
+    if (handle && !isSocialHandle(network, handle))
       throw Error('Enter your ' + (network === 'instagram' ? 'Instagram username' : 'Facebook username or numeric profile ID') + '.');
     result[network] = { handle, capture: value.capture === true };
   }

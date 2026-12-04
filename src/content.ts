@@ -8,6 +8,7 @@ import { captureInstagramPosts, createInstagramCollector, instagramPermalink } f
 import { createFacebookCollector } from './facebook.ts';
 import { createTipButtons } from './x-tip-buttons.ts';
 import { createSavedMarks } from './saved-marks.ts';
+import { createFollowLinks } from './follow-links.ts';
 
 function startCapture() {
   const network = captureNetwork(location.href);
@@ -18,6 +19,13 @@ function startCapture() {
   const api = globalThis.browser ?? chrome;
   const tips = network === 'x' ? createTipButtons((message) => api.runtime.sendMessage(message)) : undefined;
   let config: CaptureConfig | undefined;
+  const flowers = createFollowLinks(network, async handles => {
+    const reply = await api.runtime.sendMessage({ type: 'followTargets', account: config?.pubkey, handles });
+    return reply?.ok ? reply.value : [];
+  }, async handle => {
+    const reply = await api.runtime.sendMessage({ type: 'openFollowProfile', account: config?.pubkey, handle });
+    if (!reply?.ok) throw Error('Could not open this profile.');
+  });
   // Looks up the page's own posts in the backup on this device, to mark the saved ones. A click on a mark has the
   // extension open the post's public copy.
   const marks = createSavedMarks(
@@ -193,14 +201,21 @@ function startCapture() {
     }
   }
   // Posts are looked up to mark them, and on the user's profile also to see that they get saved.
+  let scanFlowersAfter = 0, scannedListURL = '';
   function look() {
     if (!config) return;
+    // Scrolling a mounted list needs no DOM traversal until its rows change or its local matches expire.
+    if (config.pubkey && (scannedListURL !== location.href || Date.now() >= scanFlowersAfter)) {
+      flowers.scan();
+      scannedListURL = location.href;
+      scanFlowersAfter = Date.now() + 60000;
+    }
     if (config.marks || (config.capture && onProfile(config.handle))) marks.scan(config.handle, !!config.marks);
     health();
   }
 
   function schedule() {
-    if (frame !== undefined || (!config?.handle && !config?.tips)) return;
+    if (frame !== undefined || !config?.pubkey) return;
     frame = requestAnimationFrame(() => {
       frame = undefined;
       collect();
@@ -236,6 +251,8 @@ function startCapture() {
         tips?.reset(quickTip);
         tips?.useCurrency(next.tipCurrency);
         marks.reset();
+        flowers.reset();
+        scanFlowersAfter = 0;
         pending.clear();
         seen.clear();
         sentFollows.clear();
@@ -266,12 +283,15 @@ function startCapture() {
   api.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.settingsChanged) void configure();
   });
-  new MutationObserver(schedule).observe(document.documentElement, {
+  new MutationObserver(() => {
+    scanFlowersAfter = 0;
+    schedule();
+  }).observe(document.documentElement, {
     childList: true,
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['href', 'datetime', 'data-testid', 'src', 'poster', 'aria-label', 'title', 'srcset'],
+    attributeFilter: ['href', 'datetime', 'data-testid', 'src', 'poster', 'aria-label', 'role', 'aria-hidden', 'title', 'srcset'],
   });
   addEventListener('scroll', schedule, { capture: true, passive: true });
   addEventListener('popstate', () => void configure());

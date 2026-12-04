@@ -1,10 +1,11 @@
 import type { CaptureConfig, Message, TipTarget } from './types.ts';
 import type { IssuedInvoice } from './x-tips.ts';
 import type { TipSummary, TipLocation } from './tip-history.ts';
-import { followingHandle, postArticles, profileHandle, xPermalink } from './x.ts';
+import { postArticles, profileHandle, xPermalink } from './x.ts';
 import { formatFiat, tipCurrency, tipPresets } from './rates.ts';
 import qrcode from 'qrcode-generator';
-import { npubEncode } from 'nostr-tools/nip19';
+import { irisProfileURL } from './iris-links.ts';
+import { FLOWER } from './flower.ts';
 
 // Adds a quiet Social Backup flower button to X posts and a "Tip" button to profiles with a local Nostr link claim.
 // Proof and address are checked on click.
@@ -18,19 +19,6 @@ const POST = 'data-social-backup-post';
 // Profile pills share one fixed height, with or without an icon.
 const PILL = 'box-sizing:border-box;height:28px;padding:0 10px;background:transparent;border:1px solid currentColor;' +
   'border-radius:999px;font:600 13px/1 system-ui;margin-inline-start:4px';
-// The Social Backup forget-me-not (ui/icon.svg), with IDs that cannot clash with X's page.
-export const FLOWER =
-  // 18.75px like X's own action icons; an inline size so page styles cannot change it.
-  '<svg viewBox="0 0 512 512" aria-hidden="true" style="flex:none;width:18.75px;height:18.75px;display:block">' +
-  '<defs><linearGradient id="sb-tip-petal" x1="96" y1="96" x2="416" y2="416" gradientUnits="userSpaceOnUse">' +
-  '<stop offset="0" stop-color="#9ad8ff"/><stop offset="1" stop-color="#4f7dff"/></linearGradient>' +
-  '<mask id="sb-tip-cuts" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="#fff"/>' +
-  '<path fill="none" stroke="#000" stroke-linecap="round" stroke-width="10" d="M256 256l77.6-106.8M256 256l125.5 40.8M256 256v132M256 256l-125.5 40.8M256 256l-77.6-106.8"/>' +
-  '<circle cx="256" cy="256" r="56"/></mask></defs>' +
-  '<g transform="translate(256 256) scale(1.44) translate(-256 -246.5)"><g fill="url(#sb-tip-petal)" mask="url(#sb-tip-cuts)">' +
-  '<circle cx="256" cy="156" r="76"/><circle cx="351.1" cy="225.1" r="76"/><circle cx="314.8" cy="336.9" r="76"/>' +
-  '<circle cx="197.2" cy="336.9" r="76"/><circle cx="160.9" cy="225.1" r="76"/></g>' +
-  '<circle cx="256" cy="256" r="38" fill="#ffd66e"/></g></svg>';
 
 function author(article: Element) {
   for (const link of article.querySelectorAll('[data-testid="User-Name"] a[href]')) {
@@ -69,14 +57,6 @@ export function createTipButtons(send: Send, doc: Document = document) {
   const asking = new Set<string>();
   // A miss can be checked locally again after a directory refresh.
   const retryAt = new Map<string, number>();
-  const followingRows = new Map<HTMLElement, { direction: string; align: string }>();
-  function restoreFollowingRow(row: HTMLElement) {
-    const before = followingRows.get(row);
-    if (!before) return;
-    row.style.flexDirection = before.direction;
-    row.style.alignItems = before.align;
-    followingRows.delete(row);
-  }
   let generation = 0;
   let quickTip: CaptureConfig['quickTip'];
   const started = new Set<string>();
@@ -337,20 +317,18 @@ export function createTipButtons(send: Send, doc: Document = document) {
       return;
     }
     show('<p>@' + handle + ' is on Nostr. Their X account proves it.</p><div class="row"><a target="_blank" rel="noopener noreferrer">Open on Iris</a></div>');
-    box.querySelector('a')!.setAttribute('href', 'https://iris.to/' + npubEncode(pubkey));
+    box.querySelector('a')!.setAttribute('href', irisProfileURL(pubkey));
   }
 
   // "Nostr ↗" next to the Tip button on a profile.
-  function nostrButton(handle: string, flower = false) {
+  function nostrButton(handle: string) {
     const node = doc.createElement('button');
     node.type = 'button';
     node.setAttribute(MARK, handle);
-    if (flower) node.innerHTML = FLOWER;
-    else node.textContent = 'Nostr ↗';
+    node.textContent = 'Nostr ↗';
     node.title = 'Open @' + handle + '’s Nostr profile';
     node.setAttribute('aria-label', node.title);
     node.style.cssText = 'display:inline-flex;align-items:center;cursor:pointer;color:inherit;white-space:nowrap;' + PILL;
-    if (flower) node.style.cssText += ';width:22px;height:22px;margin-left:3px;padding:2px;border:0;justify-content:center;flex-shrink:0';
     node.addEventListener('click', (event) => {
       if (!event.isTrusted) return;
       event.preventDefault();
@@ -557,14 +535,7 @@ export function createTipButtons(send: Send, doc: Document = document) {
     // Paths like /home look like profiles; a profile page also shows the profile name header.
     const name = tipsEnabled ? doc.querySelector('[data-testid="UserName"]') : null;
     const profile = name ? profileHandle(doc.location?.href) : undefined;
-    const cells = followingHandle(doc.location?.href)
-      ? Array.from(doc.querySelectorAll('[data-testid="primaryColumn"] [data-testid="UserCell"]')) : [];
-    const rows = cells.map(cell => {
-      const link = Array.from(cell.querySelectorAll('a[href]')).find(a =>
-        a.textContent?.trim() && profileHandle(a.getAttribute('href') ?? ''));
-      return { cell, link, handle: profileHandle(link?.getAttribute('href') ?? '') };
-    });
-    const handles = new Set([...articles.map(author), profile, ...rows.map(row => row.handle)].filter((h): h is string => !!h));
+    const handles = new Set([...articles.map(author), profile].filter((h): h is string => !!h));
     const now = Date.now();
     const unknown = [...handles]
       .filter((h) => !asking.has(h) && (retryAt.get(h) ?? 0) <= now)
@@ -592,22 +563,6 @@ export function createTipButtons(send: Send, doc: Document = document) {
           }
         });
     }
-    for (const { cell, link, handle } of rows) {
-      const existing = cell.querySelector('button[' + MARK + ']');
-      const known = handle && targets.get(handle);
-      if (existing && (!known || existing.getAttribute(MARK) !== handle)) {
-        if (existing.parentElement) restoreFollowingRow(existing.parentElement);
-        existing.remove();
-      }
-      const row = link?.parentElement;
-      if (known && row && handle && !cell.querySelector('button[' + MARK + ']')) {
-        if (!followingRows.has(row)) followingRows.set(row, { direction: row.style.flexDirection, align: row.style.alignItems });
-        row.style.flexDirection = 'row';
-        row.style.alignItems = 'center';
-        row.append(nostrButton(handle, true));
-      }
-    }
-    for (const row of followingRows.keys()) if (!row.isConnected) restoreFollowingRow(row);
     const visible: TipLocation[] = [];
     for (const article of articles) {
       const handle = author(article), target = handle && targets.get(handle), post = postInfo(article);
@@ -634,7 +589,6 @@ export function createTipButtons(send: Send, doc: Document = document) {
     markVisible(visible);
   }
   function reset(nextQuickTip?: CaptureConfig['quickTip']) {
-    for (const row of followingRows.keys()) restoreFollowingRow(row);
     quickTip = nextQuickTip;
     cancelGesture();
     started.clear();

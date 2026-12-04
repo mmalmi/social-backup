@@ -1,8 +1,11 @@
 import type { Event } from 'nostr-tools/pure';
-import type { Archive, Profile, TipTarget } from './types.ts';
+import type { Archive, Profile, SocialNetwork, TipTarget } from './types.ts';
 import { profileFromEvent } from './profile.ts';
 import { IDENTITY_KIND, checkXProof, xClaims, type XClaim } from './x-identity.ts';
 import { isOwnEvent } from './model.ts';
+import { isSocialHandle } from './social.ts';
+import { facebookPermalink, facebookPostURL } from './facebook.ts';
+import { instagramPermalink } from './instagram.ts';
 import seed from './x-graph-seed.json' with { type: 'json' };
 import legacy from './x-legacy-proofs.json' with { type: 'json' };
 
@@ -22,8 +25,40 @@ export interface DirectoryRow {
   id: string;
   handles: string[];
   claims: XClaim[];
+  /** Absent on rows indexed before Facebook and Instagram proofs were supported. */
+  socialProofs?: SocialProof[];
   /** From a kind 0 row, so profiles show without asking relays while you browse. */
   profile?: Profile;
+}
+
+interface SocialProof {
+  network: SocialNetwork;
+  handle: string;
+  id: string;
+  url: string;
+}
+
+// Accept a public proof post ID or permalink. Build the URL ourselves before fetching it.
+function socialProofs(event: Event): SocialProof[] {
+  const result: SocialProof[] = [];
+  for (const [tag, identity, proof] of event.tags) {
+    if (tag !== 'i' || !identity || !proof) continue;
+    const match = /^(facebook|instagram):([^:]+)$/i.exec(identity);
+    if (!match) continue;
+    const network = match[1].toLowerCase() as SocialNetwork, handle = match[2].toLowerCase();
+    if (!isSocialHandle(network, handle)) continue;
+    if (network === 'facebook') {
+      const id = /^(?:\d{1,25}|pfbid[a-z0-9]{8,100})$/i.test(proof) ? proof : facebookPermalink(proof, handle);
+      if (id) result.push({ network, handle, id, url: facebookPostURL(handle, id) });
+    } else {
+      const id = /^[A-Za-z0-9_-]{1,32}$/.test(proof) ? proof : instagramPermalink(proof, handle);
+      if (id) {
+        const path = proof.includes('/') && new URL(proof).pathname.includes('/reel/') ? 'reel' : 'p';
+        result.push({ network, handle, id, url: 'https://www.instagram.com/' + path + '/' + id + '/' });
+      }
+    }
+  }
+  return result;
 }
 
 // Two-hop owners projected from nostr-social-graph's checksum-pinned October 29 bootstrap.
@@ -38,13 +73,29 @@ export async function saveDirectory(db: Archive, events: Event[]) {
     if (![0, IDENTITY_KIND].includes(event.kind) || !isOwnEvent(event, event.pubkey)) continue;
     const previous = await tx.store.get([event.pubkey, event.kind]);
     if (previous && (previous.created_at > event.created_at ||
-        (previous.created_at === event.created_at && previous.id <= event.id))) continue;
+        (previous.created_at === event.created_at && (previous.id < event.id ||
+          (previous.id === event.id && previous.socialProofs !== undefined))))) continue;
     const { pubkey, kind, created_at, id } = event;
     const claims = xClaims(event);
+    const proofs = socialProofs(event);
+    const handles = [...claims.map(c => c.handle), ...proofs.map(p => p.network + ':' + p.handle)];
     const profile = kind === 0 ? profileFromEvent(event) : undefined;
-    await tx.store.put({ pubkey, kind, created_at, id, claims, handles: claims.map(c => c.handle), ...(profile ? { profile } : {}) });
+    await tx.store.put({ pubkey, kind, created_at, id, claims, handles, socialProofs: proofs, ...(profile ? { profile } : {}) });
   }
   await tx.done;
+}
+
+export async function socialDirectoryMatch(db: Archive, network: SocialNetwork, handle: string) {
+  const rows = await db.getAllFromIndex('xDirectory', 'handles', network + ':' + handle);
+  let match: { pubkey: string; eventId: string; proof: SocialProof } | undefined;
+  for (const row of rows) {
+    if (row.kind === 0 && await db.getKey('xDirectory', [row.pubkey, IDENTITY_KIND])) continue;
+    const proof = row.socialProofs?.find(p => p.network === network && p.handle === handle);
+    if (!proof) continue;
+    if (match && match.pubkey !== row.pubkey) return;
+    match = { pubkey: row.pubkey, eventId: row.id, proof };
+  }
+  return match;
 }
 
 export async function directoryClaims(db: Archive, handle: string) {

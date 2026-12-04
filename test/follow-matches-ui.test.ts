@@ -53,7 +53,7 @@ test('200 matches stay paged and searchable, hide existing follows, and never di
   assert.ok(button('Follow 180 on Nostr'));
   assert.match(rows()[0].textContent, /Person 020/);
   assert.doesNotMatch(text(), /[a-f0-9]{8}…|[a-f0-9]{64}|npub1/);
-  assert.match(rows()[0].querySelector('a')!.href, /^https:\/\/iris\.to\/npub1/);
+  assert.match(rows()[0].querySelector('a')!.href, /^https:\/\/social\.iris\.to\/npub1/);
   button('Next').click();
   await until(() => /Person 030/.test(rows()[0].textContent));
   rows()[0].querySelector('input')!.click();

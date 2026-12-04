@@ -22,12 +22,13 @@ import type { ImportOptions, ImportResult } from './relays.ts';
 import { errorMessage, type NewProfile } from './types.ts';
 import { imageDataURL, resolveImage } from './helper-images.ts';
 import { readCooldown, readPointer, readRoot } from './archive.ts';
-import { noteEncode, nsecEncode } from 'nostr-tools/nip19';
+import { irisNoteURL, irisProfileURL } from './iris-links.ts';
+import { nsecEncode } from 'nostr-tools/nip19';
 import { generateSecretKey, getPublicKey, finalizeEvent } from 'nostr-tools/pure';
 import { ArchiveEventBus, archiveRouter, localArchive } from './archive-event-bus.ts';
 import { SimplePool } from 'nostr-tools/pool';
 import { checkXProof, contactsTemplate, xClaims, XRateLimited, identityTemplate, IDENTITY_KIND, isProofPost } from './x-identity.ts';
-import { directoryAuthors, directoryClaims, saveDirectory, verifiedTarget } from './x-directory.ts';
+import { directoryAuthors, directoryClaims, saveDirectory, socialDirectoryMatch, verifiedTarget } from './x-directory.ts';
 import { compareEvents } from './reconcile.ts';
 import { lightningAddress, matchingNote, payInfo, tipInvoice } from './x-tips.ts';
 import { invoiceDetails, readTipMarks, summarizeTips } from './tip-history.ts';
@@ -43,7 +44,7 @@ import { relaySource, RateLimitAwarePool, RelayRateLimitError, retryRelayOutbox 
 import { createUploadAuth } from 'nostr-tools/nipb7';
 import { DEFAULT_BLOSSOM_SERVER, blossomOrigin, mediaServers, publicMediaURL } from './media-refs.ts';
 import { DEFAULT_MEDIA_MIB, accountFetch, backupMedia } from './media-files.ts';
-import { captureNetwork, captureSites, socialProfile, socialSettings, canDeliverCapture, validateSocialPost } from './social.ts';
+import { captureNetwork, captureSites, isSocialHandle, socialProfile, socialSettings, canDeliverCapture, validateSocialPost } from './social.ts';
 import { siteIcon, siteState, type PageReport, type TabReport } from './site-status.ts';
 import { instagramPermalink } from './instagram.ts';
 import { ownOriginal, quoteTargets, replyTarget, resolveQuotes, targetKey } from './quotes.ts';
@@ -486,7 +487,7 @@ async function refreshDirectory(db: Archive, conf: Settings) {
   const start = Number(offset) < authors.length ? Number(offset) : 0;
   const batch = authors.slice(start, start + 128);
   const rows = (await Promise.all(batch.flatMap(key => [0, IDENTITY_KIND].map(kind =>
-    db.get('xDirectory', [key, kind]))))).filter(row => row !== undefined);
+    db.get('xDirectory', [key, kind]))))).filter((row): row is NonNullable<typeof row> => row?.socialProofs !== undefined);
   const until = Math.floor(Date.now() / 1000);
   const filter = { kinds: [0, IDENTITY_KIND], authors: batch, since: 0, until };
   await Promise.all(conf.relays.map(async url => {
@@ -562,6 +563,65 @@ async function tipTargets(db: Archive, handles: string[]) {
     result[handle] = claim ? { pubkey: claim.pubkey, proof: claim.proof } : null;
   }
   return result;
+}
+
+async function refreshFollowIdentities(db: Archive, conf: Settings, authors: string[]) {
+  // Sync may disconnect its pool after any job. Keep the click's subscriptions separate and close them on completion.
+  const connection = new RateLimitAwarePool();
+  try {
+    const reads = await Promise.all(authors.map(async pubkey => {
+      const cached = await db.get('xDirectory', [pubkey, IDENTITY_KIND]) ?? await db.get('xDirectory', [pubkey, 0]);
+      const events: NostrEvent[] = [];
+      let complete = false, ready!: () => void;
+      const fresh = new Promise<void>(resolve => { ready = resolve; });
+      const requests = conf.relays.map(async url => {
+        const page = await readPage(url, { authors: [pubkey], kinds: [0, IDENTITY_KIND], limit: 8 }, connection);
+        events.push(...page.events);
+        if (!page.complete) return;
+        complete = true;
+        // A signed identity list supersedes kind 0. A slower relay need not hold up a current signed answer.
+        if (page.events.some(e => !cached || (e.kind === IDENTITY_KIND && cached.kind === 0) ||
+          (e.kind === cached.kind && (e.created_at > cached.created_at || (e.created_at === cached.created_at && e.id <= cached.id))))) ready();
+      });
+      // A snapshot-only X claim has no signed event. Check all relay answers for a replacement in that case.
+      await Promise.race([fresh, Promise.allSettled(requests)]);
+      return { pubkey, complete, events: [...events] };
+    }));
+    await saveDirectory(db, reads.flatMap(read => read.events));
+    return reads;
+  } finally { connection.destroy(); }
+}
+
+// The flower only sends a handle. Resolve it again here and keep the destination out of the host page.
+async function openFollowProfile(db: Archive, conf: Settings, network: 'x' | 'facebook' | 'instagram', handle: string, sender: Sender) {
+  const match = network === 'x' ? undefined : await socialDirectoryMatch(db, network, handle);
+  const authors = network === 'x' ? [...new Set((await directoryClaims(db, handle)).slice(0, 4).map(c => c.pubkey))] :
+    match ? [match.pubkey] : [];
+  const failed = 'Could not confirm this Nostr profile.';
+  if (!authors.length) throw Error(failed);
+  const reads = await refreshFollowIdentities(db, conf, authors);
+  if (!reads.some(read => read.complete)) throw Error('Could not refresh the Nostr identity.');
+  let pubkey: string | undefined;
+  if (network === 'x') {
+    pubkey = (await verifiedTarget(db, handle))?.pubkey;
+  } else {
+    const current = await socialDirectoryMatch(db, network, handle);
+    if (!current || current.pubkey !== match?.pubkey) throw Error('The Nostr identity claim changed.');
+    if (!reads[0].events.some(event => event.id === current.eventId)) throw Error('Could not refresh the signed identity claim.');
+    const proof = current.proof;
+    const post = await readQuoteOriginal({ ...proof, link: proof.url, attributed: true }, AbortSignal.timeout(15000));
+    if (!post || post === 'other-author' || post.visibility !== 'public' || post.author !== handle ||
+        post.id !== proof.id || !isProofPost(post.text, current.pubkey)) throw Error('Could not verify the public proof post.');
+    if ((await socialDirectoryMatch(db, network, handle))?.eventId !== current.eventId) throw Error('The Nostr identity claim changed.');
+    pubkey = current.pubkey;
+  }
+  const read = reads.find(read => read.pubkey === pubkey);
+  if (!pubkey || !read?.complete) throw Error(failed);
+  const latest = await db.get('xDirectory', [pubkey, IDENTITY_KIND]) ?? await db.get('xDirectory', [pubkey, 0]);
+  if (latest && !read.events.some(event => event.id === latest.id)) throw Error(failed);
+  if ((await settings()).pubkey !== conf.pubkey) throw Error('The active profile changed.');
+  await api.tabs.create({ url: irisProfileURL(pubkey),
+    ...(typeof sender.tab?.index === 'number' ? { index: sender.tab.index + 1 } : {}) });
 }
 
 // The verified Nostr key for an X handle, checked against its current identity list:
@@ -1182,10 +1242,25 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       throw Error('Untrusted approval.');
     return msg.decision === undefined ? approval(msg, sessionKey) : write(() => approval(msg, sessionKey));
   }
-  if (!trustedPage && !['captureConfig', 'pageStatus', 'capture', 'savedPosts', 'openSaved', 'xFollows', 'xProof', 'tipProfile', 'tipTargets', 'tipInvoice', 'tipRate', 'tipPost', 'tipMarks', 'openTipWallet', 'nostrLink'].includes(msg.type))
+  if (!trustedPage && !['captureConfig', 'pageStatus', 'capture', 'savedPosts', 'openSaved', 'followTargets', 'openFollowProfile', 'xFollows', 'xProof', 'tipProfile', 'tipTargets', 'tipInvoice', 'tipRate', 'tipPost', 'tipMarks', 'openTipWallet', 'nostrLink'].includes(msg.type))
     throw Error('Extension page required.');
   const db = await openArchive(conf.archiveName);
   try {
+    if (msg.type === 'followTargets' || msg.type === 'openFollowProfile') {
+      // Local hints depend only on the content script's origin. Chrome's tab URL can lag behind navigation.
+      const network = captureNetwork(msg.type === 'followTargets' ? sender.url : capturePage(sender));
+      if (!network || !sender.tab) throw Error('Open a supported follow list.');
+      const handles = msg.type === 'followTargets' ? msg.handles : [msg.handle];
+      if (!Array.isArray(handles) || handles.length > 50 || !handles.every(h =>
+        typeof h === 'string' && (network === 'x' ? handlePattern.test(h) : isSocialHandle(network, h))))
+        throw Error('Invalid handles.');
+      if (msg.type === 'openFollowProfile') return await openFollowProfile(db, conf, network, msg.handle, sender);
+      const matches = await Promise.all([...new Set(handles)].map(async handle => {
+        const known = network === 'x' ? (await directoryClaims(db, handle)).length : await socialDirectoryMatch(db, network, handle);
+        return known ? handle : undefined;
+      }));
+      return matches.filter(handle => handle !== undefined);
+    }
     if (msg.type === 'captureConfig' || msg.type === 'pageStatus' || msg.type === 'capture' || msg.type === 'savedPosts' || msg.type === 'openSaved') {
       const network = captureNetwork(sender.url);
       if (!network || !sender.tab || !sender.url) throw Error('Invalid capture source.');
@@ -1201,7 +1276,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         // A click on a mark opens the post's public copy on Iris. The page it came from never sees which note that is.
         const event = found[0]?.event;
         if (event) await api.tabs.create({
-          url: 'https://iris.to/' + noteEncode(event),
+          url: irisNoteURL(event),
           ...(typeof sender.tab.index === 'number' ? { index: sender.tab.index + 1 } : {}),
         });
         return !!event;

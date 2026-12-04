@@ -1,6 +1,6 @@
 <script lang="ts">
   import Avatar from '@iris/svelte-ui/Avatar.svelte';
-  import { npubEncode } from 'nostr-tools/nip19';
+  import { irisProfileURL } from '../iris-links.ts';
   import type { Profile } from '../types.ts';
 
   // `onopen` replaces the Iris profile link, for example to open the backup page from the popup.
@@ -21,7 +21,7 @@
   target={onopen ? undefined : '_blank'}
   rel="noopener noreferrer"
   title={onopen ? 'Open backup' : 'View profile on Iris'}
-  href={!pubkey ? undefined : onopen ? 'archive.html' : 'https://iris.to/' + npubEncode(pubkey)}
+  href={!pubkey ? undefined : onopen ? 'archive.html' : irisProfileURL(pubkey)}
   onclick={(event) => {
     if (!onopen) return;
     event.preventDefault();

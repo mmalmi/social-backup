@@ -275,6 +275,8 @@ export interface Payloads extends WalletRPC {
   capture: { posts: Capture[] };
   savedPosts: { ids: string[] };
   openSaved: { id: string };
+  followTargets: { handles: string[] };
+  openFollowProfile: { handle: string };
   settings: SettingsForm;
   watch: { pubkey: string };
   unlock: { key: string };
@@ -331,6 +333,7 @@ interface ActionResults extends WalletResults {
   savedPosts: { id: string; onNostr: boolean }[];
   /** Whether the post's public copy was opened. */
   openSaved: boolean;
+  followTargets: string[];
   authorizeMediaUpload: Event;
   nip07: string | Event;
   approval: Approval | void;

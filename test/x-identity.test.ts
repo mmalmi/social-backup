@@ -89,3 +89,29 @@ test('legacy directory references require a live proof and yield to a current id
     assert.equal(await verifiedTarget(db, 'hodlonaut', async () => true), undefined);
   } finally { db.close(); }
 });
+
+test('older directory rows acquire platform-specific proofs on refresh and conflicting claims stay unlinked', async () => {
+  const { openArchive } = await import('../src/archive.ts');
+  const { saveDirectory, socialDirectoryMatch } = await import('../src/x-directory.ts');
+  const db = await openArchive('social-proof-upgrade');
+  const link = finalizeEvent({ kind: 0, created_at: 2, content: '{}', tags: [
+    ['i', 'instagram:Alice', 'https://www.instagram.com/reel/Proof1/'],
+    ['i', 'facebook:123', 'https://www.facebook.com/permalink.php?id=123&story_fbid=456'],
+    ['i', 'facebook:alice', 'https://www.facebook.com/other/posts/123'],
+    ['i', 'instagram:other', 'https://elsewhere.example/p/Proof1/'],
+  ] }, secret);
+  try {
+    await db.put('xDirectory', { kind: 0, pubkey, created_at: 2, id: link.id, handles: [], claims: [] });
+    await saveDirectory(db, [link]);
+    assert.equal((await socialDirectoryMatch(db, 'instagram', 'alice'))?.proof.url, 'https://www.instagram.com/reel/Proof1/');
+    assert.equal((await socialDirectoryMatch(db, 'facebook', '123'))?.proof.id, '456');
+    assert.equal(await socialDirectoryMatch(db, 'facebook', 'alice'), undefined);
+    assert.equal(await socialDirectoryMatch(db, 'instagram', 'other'), undefined);
+    const conflicting = finalizeEvent({ kind: 10011, created_at: 3, content: '', tags: [['i','instagram:alice','OtherProof']] }, generateSecretKey());
+    await saveDirectory(db, [conflicting]);
+    assert.equal(await socialDirectoryMatch(db, 'instagram', 'alice'), undefined);
+    await saveDirectory(db, [finalizeEvent({ kind: 10011, created_at: 1, content: '', tags: [] }, secret)]);
+    assert.equal(await socialDirectoryMatch(db, 'facebook', '123'), undefined);
+    assert.equal((await socialDirectoryMatch(db, 'instagram', 'alice'))?.pubkey, conflicting.pubkey);
+  } finally { db.close(); }
+});

@@ -1,6 +1,6 @@
 <script lang="ts">
   import Avatar from '@iris/svelte-ui/Avatar.svelte';
-  import { npubEncode } from 'nostr-tools/nip19';
+  import { irisProfileURL } from '../iris-links.ts';
   import type { NostrCard } from '../types.ts';
   import { notice, send } from '../ui.ts';
 
@@ -12,7 +12,7 @@
     following = card.following;
   });
 
-  const href = $derived('https://iris.to/' + npubEncode(card.pubkey));
+  const href = $derived(irisProfileURL(card.pubkey));
   const name = $derived(card.profile?.displayName || '@' + card.handle);
 
   async function follow() {

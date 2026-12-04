@@ -1,6 +1,6 @@
 <script lang="ts">
   import { indexName } from '../index-pointer.ts';
-  import { npubEncode } from 'nostr-tools/nip19';
+  import { irisProfileURL } from '../iris-links.ts';
   import { mediaServers, publicMediaURL } from '../media-refs.ts';
   import { dump, openArchive } from '../archive.ts';
   import { onlineSummary, syncedAt } from '../relay-summary.ts';
@@ -104,7 +104,7 @@
       >{running ? 'Syncing…' : 'Sync now'}</button
     >
     {#if pubkey}
-      <a class="button secondary" id="viewOnIris" href={'https://iris.to/' + npubEncode(pubkey)} target="_blank" rel="noopener noreferrer"
+      <a class="button secondary" id="viewOnIris" href={irisProfileURL(pubkey)} target="_blank" rel="noopener noreferrer"
         >See your posts on Iris</a
       >
     {/if}
