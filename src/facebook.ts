@@ -207,10 +207,14 @@ export function facebookPostLinks(doc: Document, handle: string) {
   for (const article of doc.querySelectorAll(container)) {
     if (article.parentElement?.closest('[role="article"]')) continue;
     const name = article.querySelector('[data-ad-rendering-role="profile_name"] a[href]');
-    if (!name || name.closest(container) !== article ||
-        facebookProfile(name.getAttribute('href') ?? '') !== handle) continue;
+    if (!name || facebookProfile(name.getAttribute('href') ?? '') !== handle) continue;
+    // A virtualized wrapper can sit inside the article or be the row itself.
+    // Match the date and byline in the same wrapper, outside embedded articles.
+    const row = name.closest(container);
+    if (row !== article && name.closest('[role="article"]') !== article) continue;
     for (const link of article.querySelectorAll('a[href]')) {
-      if (link.closest(container) !== article ||
+      if (link.closest(container) !== row ||
+          link.closest('[role="article"]') !== name.closest('[role="article"]') ||
           link.closest('[data-ad-rendering-role="story_message"],[data-ad-preview="message"]') ||
           !(name.compareDocumentPosition(link) & 4)) continue;
       const id = facebookPermalink(link.getAttribute('href') ?? '', handle);

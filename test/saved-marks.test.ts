@@ -184,8 +184,8 @@ test('an Instagram tile without a box of its own gets no mark', async (t) => {
 });
 
 test('Facebook marks a saved post beside its date', async (t) => {
-  const post = (name: string, id: string) => '<div role="article"><div data-ad-rendering-role="profile_name"><h2><a href="/' + name + '">Page</a></h2></div>' +
-    '<span><a href="https://www.facebook.com/' + name + '/posts/' + id + '">19h</a></span><div data-ad-rendering-role="story_message">Text</div></div>';
+  const post = (name: string, id: string) => '<div role="article"><div data-virtualized="false"><div data-ad-rendering-role="profile_name"><h2><a href="/' + name + '">Page</a></h2></div>' +
+    '<span><a href="https://www.facebook.com/' + name + '/posts/' + id + '">19h</a></span><div data-ad-rendering-role="story_message">Text</div></div></div>';
   const doc = page(t, 'https://www.facebook.com/example.page/', post('example.page', 'pfbidSaved123') + post('example.page', 'pfbidOther123') + post('someone.else', 'pfbidTheirs123'));
   const store = backup(['pfbidSaved123', 'pfbidTheirs123']);
   const marks = createSavedMarks('facebook', store.ask, store.open, doc);
