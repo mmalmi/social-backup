@@ -1,6 +1,6 @@
 import type { SocialNetwork } from './types.ts';
 import { FLOWER } from './flower.ts';
-import { articlePost, postArticles } from './x.ts';
+import { articlePost, belongsToPost, postArticles } from './x.ts';
 import { instagramPostLinks } from './instagram.ts';
 import { facebookPostLinks } from './facebook.ts';
 
@@ -89,10 +89,11 @@ export function createSavedMarks(network: 'x' | SocialNetwork, ask: Ask, open: (
     const found: Spot[] = [];
     if (network === 'x') {
       for (const article of postArticles(doc)) {
-        if (article.parentElement?.closest('article') || articlePost(article)?.author !== handle) continue;
+        const post = articlePost(article);
+        if (post?.author !== handle) continue;
         // In the action bar, or at the end of the post if X's page no longer has one.
-        const bar = Array.from(article.querySelectorAll('[role="group"]')).filter((group) => group.closest('article') === article).at(-1);
-        found.push({ id: articlePost(article)!.id, host: bar ?? article, kind: 'bar' });
+        const bar = Array.from(article.querySelectorAll('[role="group"]')).filter((group) => belongsToPost(article, group)).at(-1);
+        found.push({ id: post.id, host: bar ?? article, kind: 'bar' });
       }
     } else if (network === 'instagram') {
       for (const { id, link, tile } of instagramPostLinks(doc, doc.location?.href ?? '', handle)) {

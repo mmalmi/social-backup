@@ -1,7 +1,7 @@
 import type { CaptureConfig, Message, TipTarget } from './types.ts';
 import type { IssuedInvoice } from './x-tips.ts';
 import type { TipSummary, TipLocation } from './tip-history.ts';
-import { postArticles, profileHandle, xPermalink } from './x.ts';
+import { articleMillis, articlePost, articleText, belongsToPost, postArticles, profileHandle, xPermalink } from './x.ts';
 import { formatFiat, tipCurrency, tipPresets } from './rates.ts';
 import qrcode from 'qrcode-generator';
 import { irisProfileURL } from './iris-links.ts';
@@ -20,17 +20,14 @@ const POST = 'data-social-backup-post';
 const PILL = 'box-sizing:border-box;height:28px;padding:0 10px;background:transparent;border:1px solid currentColor;' +
   'border-radius:999px;font:600 13px/1 system-ui;margin-inline-start:4px';
 
-function author(article: Element) {
+function headerAuthor(article: Element) {
   for (const link of article.querySelectorAll('[data-testid="User-Name"] a[href]')) {
-    if (link.closest('article') !== article) continue;
+    if (!belongsToPost(article, link)) continue;
     // The header links to the author's profile and to the post, which also names the author.
     const href = link.getAttribute('href') ?? '';
     const handle = profileHandle(href) ?? xPermalink(href)?.author;
     if (handle) return handle;
   }
-  // Without X's name header, the post's own timestamp permalink still names its author.
-  const time = Array.from(article.querySelectorAll('a[href] time')).find((t) => t.closest('article') === article);
-  return xPermalink(time?.closest('a')?.getAttribute('href') ?? '')?.author;
 }
 // The post's ID, time and opening text, used to find its Nostr copy when a tip popover opens.
 interface Post {
@@ -38,15 +35,11 @@ interface Post {
   time?: number;
   text?: string;
 }
-const postTime = (article: Element) => Array.from(article.querySelectorAll('a[href] time')).find(t => t.closest('article') === article);
-function postInfo(article: Element): Post | undefined {
-  const time = postTime(article);
-  const id = xPermalink(time?.closest('a')?.getAttribute('href') ?? '')?.id;
-  if (!id) return;
-  const seconds = Math.floor(Date.parse(time?.getAttribute('datetime') ?? '') / 1000);
-  const text = Array.from(article.querySelectorAll('[data-testid="tweetText"]')).find((t) => t.closest('article') === article);
+function postInfo(article: Element, post: NonNullable<ReturnType<typeof articlePost>>): Post {
+  const seconds = Math.floor(articleMillis(post) / 1000);
+  const text = articleText(article, post.header);
   return {
-    id,
+    id: post.id,
     ...(Number.isSafeInteger(seconds) ? { time: seconds } : {}),
     ...(text?.textContent ? { text: text.textContent.slice(0, 280) } : {}),
   };
@@ -175,6 +168,12 @@ export function createTipButtons(send: Send, doc: Document = document) {
       (placement === 'profile' ? PILL : 'background:none;border:0;font:13px/1 system-ui;padding:0 10px');
     // In a pill the flower matches the label's size; on posts it matches X's action icons.
     if (placement === 'profile') Object.assign(node.querySelector('svg')!.style, { width: '16px', height: '16px' });
+    const stillOnPost = () => {
+      if (!article) return true;
+      const link = articlePost(article);
+      return belongsToPost(article, node) && node.parentElement === parent &&
+        (post ? link?.author === handle && link.id === post.id : headerAuthor(article) === handle);
+    };
     if (quickTip && post && article && target) {
       node.style.setProperty('touch-action', 'manipulation');
       node.style.setProperty('user-select', 'none');
@@ -184,11 +183,8 @@ export function createTipButtons(send: Send, doc: Document = document) {
       const key = locationKey({ pubkey: target.pubkey, post: post.id });
       const settings = quickTip;
       const flower = node.querySelector('svg')!;
-      const currentPost = () => {
-        const link = xPermalink(postTime(article)?.closest('a')?.getAttribute('href') ?? '');
-        return node.isConnected && node.closest('article') === article && node.parentElement === parent && author(article) === handle &&
-          link?.author === handle && link.id === post.id && targets.get(handle)?.pubkey === target.pubkey && quickTip === settings;
-      };
+      const currentPost = () => node.isConnected && stillOnPost() &&
+        targets.get(handle)?.pubkey === target.pubkey && quickTip === settings;
       const currentHit = (x: number, y: number) => {
         if (!currentPost() || doc.hidden || !node.contains(doc.elementFromPoint(x, y))) return false;
         const rect = flower.getBoundingClientRect(), bounds = article.getBoundingClientRect();
@@ -248,7 +244,7 @@ export function createTipButtons(send: Send, doc: Document = document) {
         }, 500);
       });
     } else node.addEventListener('click', event => {
-      if (!event.isTrusted || !node.isConnected) return;
+      if (!event.isTrusted || !node.isConnected || !stillOnPost()) return;
       event.preventDefault();
       event.stopPropagation();
       void open(node, handle, post);
@@ -531,11 +527,14 @@ export function createTipButtons(send: Send, doc: Document = document) {
 
   /** Adds buttons for known targets and asks about new handles. `own` is the user's X handle. */
   function scan(own = '', tipsEnabled = true) {
-    const articles = tipsEnabled ? postArticles(doc) : [];
+    const articles = (tipsEnabled ? postArticles(doc) : []).map(article => {
+      const post = articlePost(article);
+      return { article, post, handle: post?.author ?? headerAuthor(article) };
+    });
     // Paths like /home look like profiles; a profile page also shows the profile name header.
     const name = tipsEnabled ? doc.querySelector('[data-testid="UserName"]') : null;
     const profile = name ? profileHandle(doc.location?.href) : undefined;
-    const handles = new Set([...articles.map(author), profile].filter((h): h is string => !!h));
+    const handles = new Set([...articles.map(row => row.handle), profile].filter((h): h is string => !!h));
     const now = Date.now();
     const unknown = [...handles]
       .filter((h) => !asking.has(h) && (retryAt.get(h) ?? 0) <= now)
@@ -564,16 +563,16 @@ export function createTipButtons(send: Send, doc: Document = document) {
         });
     }
     const visible: TipLocation[] = [];
-    for (const article of articles) {
-      const handle = author(article), target = handle && targets.get(handle), post = postInfo(article);
-      const existing = Array.from(article.querySelectorAll<HTMLElement>('button[' + MARK + ']')).find(b => b.closest('article') === article);
+    for (const { article, handle, post: source } of articles) {
+      const target = handle && targets.get(handle), post = target && source ? postInfo(article, source) : undefined;
+      const existing = Array.from(article.querySelectorAll<HTMLElement>('button[' + MARK + ']')).find(b => belongsToPost(article, b));
       // X can reuse an article element for a different post while scrolling.
       const current = existing && target && handle !== own && existing.getAttribute(MARK) === handle && existing.getAttribute(POST) === (post?.id ?? null);
       if (existing && !current) existing.remove();
       if (!target || !handle || handle === own) continue;
       if (post) visible.push({ pubkey: target.pubkey, post: post.id });
       if (current) continue;
-      const bar = Array.from(article.querySelectorAll('[role="group"]')).filter((g) => g.closest('article') === article).at(-1);
+      const bar = Array.from(article.querySelectorAll('[role="group"]')).filter((g) => belongsToPost(article, g)).at(-1);
       (bar ?? article).append(button(handle, post, 'post', article, bar ?? article));
     }
     // On the name row, after the name and badges, rather than on a line of its own.

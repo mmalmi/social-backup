@@ -96,12 +96,12 @@ test('a text-only Cashu mint invoice is explicitly reissued as ordinary Lightnin
 
 test('tip buttons appear only for verified accounts and open the wallet with a checked invoice', async () => {
   const { Window } = await import('happy-dom');
-  const { article } = await import('./fixtures.ts');
+  const { article, currentArticle } = await import('./fixtures.ts');
   const { createTipButtons } = await import('../src/x-tip-buttons.ts');
   const window = new Window({ url: 'https://x.com/home' });
   const doc = window.document as unknown as Document;
   const bar = '<div role="group"><button>Like</button></div>';
-  doc.body.innerHTML = article('alice', '9', 'Great post', bar) + article('bob', '10', 'Hi', bar) + article('me', '11', 'Mine', bar);
+  doc.body.innerHTML = currentArticle('alice', '9', 'Great post') + article('bob', '10', 'Hi', bar) + article('me', '11', 'Mine', bar);
   const sent: Record<string, unknown>[] = [];
   const target = { pubkey: getPublicKey(secret), lightning: 'alice@wallet.example' };
   const tips = createTipButtons(async (message) => {

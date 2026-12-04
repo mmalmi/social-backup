@@ -14,7 +14,7 @@ import {
 } from 'nostr-tools/pure';
 import { nsecEncode, npubEncode } from 'nostr-tools/nip19';
 import { startBrowserFixture } from './browser-fixture.ts';
-import { profileHTML } from '../test/fixtures.ts';
+import { article, currentArticle } from '../test/fixtures.ts';
 import './build.ts';
 
 const browser = process.argv[2] ?? 'chrome';
@@ -197,7 +197,8 @@ try {
   await http('DELETE', path + '/window');
   await http('POST', path + '/window', { handle: followingTab });
   // X changes routes and content without replacing the document. Chrome retains the sender's first URL.
-  await js("history.pushState(null,'','/alice');document.body.innerHTML=arguments[0]", profileHTML);
+  const profile = currentArticle('alice', '123', 'Hello<br>backup <img alt="🌲">') + article('bob', '456', 'Foreign content');
+  await js("history.pushState(null,'','/alice');document.body.innerHTML=arguments[0]", profile);
   try {
     await waitFor(() => saved.length === 1, 'published X event');
   } catch (error) {
@@ -221,6 +222,7 @@ try {
     throw error;
   }
   assert.equal(saved[0].content, 'Hello\nbackup 🌲');
+  await waitFor(() => js(`return !!document.querySelector('[role="group"] [data-social-backup-saved="123"][role="link"]')`), 'saved flower on the verified X post');
   await go(options);
   await waitFor(
     () =>

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
 import { capturePosts } from '../src/x.ts';
 import { xTemplate, relayList } from '../src/model.ts';
-import { profileHTML, article } from './fixtures.ts';
+import { profileHTML, article, currentArticle } from './fixtures.ts';
 function capture(html: string, url = 'https://x.com/alice', handle = 'alice') {
   const win = new Window({
     url,
@@ -287,4 +287,40 @@ test('if X changes its page, posts are still found by their permalink and filled
   }]);
   // A tagged post whose text has not mounted yet waits for its public original the same way.
   assert.equal(capture(article('alice', '78', null))[0].truncated, true);
+});
+
+test('current X timestamps, media and quotes coexist with legacy posts', () => {
+  const photo = '<img src="https://pbs.twimg.com/media/one?format=jpg">';
+  const quote = '<div role="link">' + currentArticle('bob', '88', 'Quoted') + '</div>';
+  const current = currentArticle('alice', '77', 'Current', photo + quote);
+  assert.equal(capture(currentArticle('alice', '78', '❤️').replace('lang="en"', 'class="whitespace-pre-wrap"'))[0].text, '❤️');
+  const posts = capture(article('alice', '99', 'Legacy') + current);
+  assert.deepEqual(posts.map(p => p.id), ['99', '77']);
+  assert.deepEqual(posts[1], {author:'alice', id:'77', time:1704164645, hasQuoteCard:true,
+    text:'Current\n\nhttps://pbs.twimg.com/media/one?format=jpg\n\nhttps://x.com/bob/status/88'});
+  assert.deepEqual(capture(currentArticle('bob', '66', 'Foreign', '<div role="link">' + current + '</div>')), []);
+  assert.deepEqual(capture('<article><div lang="en" dir="auto"><a data-base-ui-tooltip-trigger href="/alice/status/77">Linked post</a></div></article>'), []);
+});
+
+test('client-rendered X timestamps can use a modern post ID without parsing the localized date', () => {
+  const ms = 1704164645789;
+  const id = ((BigInt(ms) - 1288834974657n) << 22n).toString();
+  const hydrated = (id: string) => currentArticle('alice', id, 'Hello').replace(/<script>[\s\S]*?<\/script>/, '');
+  const [post] = capture(hydrated(id));
+  assert.equal(post?.time, Math.floor(ms / 1000));
+  assert.equal(post?.timeMs, ms);
+  assert.deepEqual(capture(hydrated('20')), []);
+});
+
+test('a profile feed can be recognized from the author, timestamp link and body in each row', () => {
+  const id = '1742020000000000000';
+  const row = (author: string, href: string, content: string) =>
+    `<div><div><a href="/${author}">@${author}</a> · <a href="${href}">2h</a></div><div>${content}</div></div>`;
+  const feed = '<main>' + row('alice', '/alice/status/' + id, 'Post with <b>formatting</b>') +
+    row('bob', '/bob/status/1742020000000000001', 'Reposted') +
+    row('bob', '/alice/status/1742020000000000002', 'Mismatched header') +
+    '<div><p>A mention <a href="/alice">@alice</a> and a <a href="/alice/status/42">link</a></p></div></main>';
+  const posts = capture(feed);
+  assert.deepEqual(posts.map(p => [p.author, p.id, p.text]), [['alice', id, 'Post with formatting']]);
+  assert.deepEqual(capture(feed, 'https://x.com/home'), []);
 });

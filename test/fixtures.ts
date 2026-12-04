@@ -10,6 +10,14 @@ export function article(author: string, id: string, text: string | null = 'A pos
     '</article>'
   );
 }
+// Current X profiles use a tooltip permalink with a formatter beside it, also on the post detail page.
+export function currentArticle(author: string, id: string, body: string, extra = '') {
+  return `<div role="link"><article><div data-anchor-to-hovered-child><a href="/${author}">@${author}</a></div>
+    <span><a href="/${author}/status/${id}" id="date-${id}" data-base-ui-tooltip-trigger>Jan 2</a>
+    <script>window.__xClientTextFormatters?.run("date-${id}", "formatRelativePastTimestamp", {"timestamp":1704164645000,"lang":"en"});</script></span>
+    <div dir="auto" lang="en">${body}</div>${extra}
+    <div role="group"><div data-engagement-action="like"><button>Like</button></div></div></article></div>`;
+}
 export const profileHTML =
   '<a data-testid="AppTabBar_Profile_Link" href="/viewer">Profile</a>' +
   article('alice', '123', 'Hello<br>backup <img alt="🌲">') +

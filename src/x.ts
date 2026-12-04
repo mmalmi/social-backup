@@ -2,30 +2,115 @@ import type { Capture } from './types.ts';
 
 const profile = /^\/([a-z\d_]{1,15})(?:\/(?:with_replies|media))?\/?$/i;
 const status = /^\/([a-z\d_]{1,15})\/status\/(\d{1,20})\/?$/i;
-const tweet = 'article[data-testid="tweet"]';
-/**
- * Posts on the page. X's test IDs have been stable for years but can change, so any article with a post
- * permalink also counts when none is tagged.
- */
+const quoted = '[role="link"]:not(a),[data-testid="quoteTweet"]';
+// X omits lang on emoji-only posts, but still preserves their whitespace.
+const currentBody = 'div[dir="auto"][lang],div[dir="auto"].whitespace-pre-wrap';
+const bodySelector = '[data-testid="tweetText"],' + currentBody;
+
+const articleSelector = 'article,[role="article"]';
+const listRow = 'li,[role="listitem"],[data-testid="cellInnerDiv"]';
+const statusLinks = 'a[href*="/status/"]';
+const controls = 'button,[role="button"],[role="group"],nav,menu,script';
+
+/** A plain timestamp link and a matching @handle must share a header. Never join two rows
+ * or infer authorship from the profile being visited. The localized label is only an identity hint. */
+function pairedHeader(link: Element, handle: string, boundary: Element | null) {
+  const label = link.textContent?.trim() ?? '';
+  if (!link.querySelector('time') && (!label || label.length > 40 || !/\p{Nd}/u.test(label) || /[@/]/.test(label))) return;
+  for (let el = link.parentElement; el && el !== boundary; el = el.parentElement) {
+    if (el.matches(articleSelector + ',' + listRow + ',main,body,ul,ol,[role="feed"],p') ||
+        el.querySelectorAll(statusLinks).length !== 1) break;
+    for (const byline of el.querySelectorAll('a[href]')) {
+      if (byline.textContent?.trim().toLowerCase() === '@' + handle &&
+          profileHandle(byline.getAttribute('href') ?? '') === handle) return el;
+    }
+  }
+}
+
+/** For otherwise unlabelled markup, accept one body alongside the header. Multiple text blocks
+ * are ambiguous, so let the public original supply the text in that case. */
+function siblingBody(header: Element, row: Element) {
+  for (let branch: Element | null = header; branch && branch !== row; branch = branch.parentElement) {
+    const candidates: Element[] = [];
+    for (let next = branch.nextElementSibling; next; next = next.nextElementSibling) {
+      if (!next.matches('div,p,span') || next.matches(quoted + ',' + controls) ||
+          next.querySelector(controls + ',' + articleSelector + ',' + listRow + ',' + quoted)) continue;
+      if (next.textContent?.trim()) candidates.push(next);
+    }
+    if (candidates.length) return candidates.length === 1 ? candidates[0] : undefined;
+  }
+}
+
+/** X can mix articles, list rows and plain repeating containers on one page. */
 export function postArticles(doc: ParentNode) {
-  const tagged = Array.from(doc.querySelectorAll(tweet));
-  return tagged.length ? tagged : Array.from(doc.querySelectorAll('article')).filter((a) => a.querySelector('a[href*="/status/"] time'));
+  const rows = new Set<Element>();
+  for (const node of doc.querySelectorAll(articleSelector + ',' + statusLinks)) {
+    if (node.matches(articleSelector)) {
+      if (!node.parentElement?.closest(articleSelector)) rows.add(node);
+      continue;
+    }
+    if (node.closest(articleSelector) || node.closest('p,' + bodySelector + ',' + controls)) continue;
+    const post = status.exec(xPath(node.getAttribute('href')));
+    if (!post) continue;
+    const item = node.closest(listRow);
+    if (item) {
+      if (item.querySelector(articleSelector) || item.parentElement?.closest(listRow)) continue;
+      const wrapper = item.firstElementChild;
+      rows.add(item.childElementCount === 1 && wrapper?.matches('[role="link"]') ? wrapper : item);
+    } else if (!node.closest(quoted)) {
+      const header = pairedHeader(node, post[1].toLowerCase(), null);
+      const row = header?.parentElement;
+      if (header && row && !row.matches('main,body,ul,ol,[role="feed"]') &&
+          row.querySelectorAll(statusLinks).length === 1 && siblingBody(header, row)) rows.add(row);
+    }
+  }
+  return [...rows];
 }
-/** An element of this post, not of a post quoted or embedded in it. */
+
+/** X wraps an entire timeline row in a role=link and uses another one inside it for quotes. */
+export function belongsToPost(article: Element, node: Element) {
+  if (!article.contains(node)) return false;
+  const inner = node.closest(articleSelector + ',' + listRow);
+  const card = node.closest(quoted);
+  return (inner === article || !article.contains(inner)) && (card === article || !article.contains(card));
+}
 function own(article: Element, selector: string) {
-  return Array.from(article.querySelectorAll(selector)).find(
-    (node) => node.closest('article') === article && !node.closest('[role="link"]:not(a),[data-testid="quoteTweet"]'),
-  );
+  return Array.from(article.querySelectorAll(selector)).find(node => belongsToPost(article, node));
 }
-/** The post's own timestamp link: in its name header, or else its first permalink outside quotes. */
-function ownTime(article: Element) {
-  return own(article, '[data-testid="User-Name"]')?.querySelector<HTMLTimeElement>('a[href] time[datetime]') ??
-    (own(article, 'a[href*="/status/"] time[datetime]') as HTMLTimeElement | undefined);
+export function articleText(article: Element, header?: Element) {
+  return own(article, '[data-testid="tweetText"]') ?? own(article, currentBody) ??
+    (header && siblingBody(header, article));
 }
-/** The post an article shows, from its own timestamp link. */
-export function articlePost(article: Element) {
-  const match = status.exec(xPath(ownTime(article)?.closest('a')?.getAttribute('href')));
-  return match ? { author: match[1].toLowerCase(), id: match[2] } : undefined;
+/** Prefer the marked timestamp. Fall back to a single status link paired with its author's byline. */
+export function articlePost(article: Element): {
+  author: string; id: string; link: Element; time: Element | null; header?: Element;
+} | undefined {
+  let fallback;
+  for (const link of article.querySelectorAll(statusLinks)) {
+    if (!belongsToPost(article, link) || article.contains(link.closest(bodySelector + ',p,' + controls))) continue;
+    const match = status.exec(xPath(link.getAttribute('href')));
+    if (!match) continue;
+    const time = link.querySelector('time');
+    const post = { author: match[1].toLowerCase(), id: match[2], link, time };
+    if (time || link.hasAttribute('data-base-ui-tooltip-trigger')) return post;
+    const header = pairedHeader(link, post.author, article);
+    if (header) fallback = fallback === undefined ? { ...post, header } : null;
+  }
+  return fallback ?? undefined;
+}
+/** Read machine time, never the localized label. The server renders a formatter beside its target link.
+ * Client-rendered rows can omit the script. Modern Snowflake IDs still carry the exact creation time. */
+export function articleMillis(post: NonNullable<ReturnType<typeof articlePost>>) {
+  const datetime = post.time?.getAttribute('datetime');
+  if (datetime) return Date.parse(datetime);
+  const script = post.link.nextElementSibling;
+  if (post.link.id && script?.tagName === 'SCRIPT') {
+    const formatter = /__xClientTextFormatters\?\.run\("([^"]+)",\s*"format(?:RelativePast|Full)Timestamp",\s*\{\s*"timestamp":\s*(\d{1,13})\b/.exec(script.textContent ?? '');
+    if (formatter?.[1] === post.link.id) return Number(formatter[2]);
+  }
+  // Small sequential IDs predate Snowflakes and encode no date.
+  if (post.id.length >= 15) return Number((BigInt(post.id) >> 22n) + 1288834974657n);
+  return NaN;
 }
 function xPath(value?: string | null) {
   try {
@@ -70,11 +155,10 @@ function bodyText(node: Node): string {
 export function proofPostIds(doc: Document, handle: string, isProof: (text: string) => boolean) {
   const ids: string[] = [];
   for (const article of postArticles(doc)) {
-    if (article.parentElement?.closest('article')) continue;
-    const match = status.exec(xPath(ownTime(article)?.closest('a')?.getAttribute('href')));
-    // Without X's text block, the whole post's text still names the key.
-    const text = own(article, '[data-testid="tweetText"]') ?? article;
-    if (match && match[1].toLowerCase() === handle && isProof(bodyText(text))) ids.push(match[2]);
+    const post = articlePost(article);
+    if (post?.author !== handle) continue;
+    const text = articleText(article, post.header);
+    if (text && isProof(bodyText(text))) ids.push(post.id);
   }
   return ids;
 }
@@ -82,36 +166,29 @@ export function capturePosts(doc: Document, url: string, handle?: string): Captu
   if (!handle || profileHandle(url) !== handle) return [];
   const posts = [];
   for (const article of postArticles(doc)) {
-    if (article.parentElement?.closest('article')) continue;
+    const post = articlePost(article);
+    if (post?.author !== handle) continue;
+    const millis = articleMillis(post);
+    if (!Number.isSafeInteger(millis) || millis < 1000 || millis > Date.now() + 300000) continue;
     const truncated = !!article.querySelector('[data-testid="tweet-text-show-more-link"]');
-    // Quote cards can have their own name, timestamp and text inside a link container.
-    const primary = (selector: string) => own(article, selector);
-    const time = ownTime(article);
-    const match = status.exec(xPath(time?.closest('a')?.getAttribute('href')));
-    if (!time || !match || match[1].toLowerCase() !== handle) continue;
     const audience = article.querySelector(
       '[data-testid="icon-lock"],[data-testid="protectedIcon"],[data-testid="superFollowsLabel"],' +
       '[data-testid="exclusiveTweetLabel"],[data-testid="trustedFriendsTweetBanner"],' +
       '[aria-label*="protected account" i],[aria-label*="subscriber-only" i],[aria-label*="subscribers only" i]',
     );
-    const text = primary('[data-testid="tweetText"]');
+    const text = articleText(article, post.header);
     const content = text && bodyText(text).trim();
-    const millis = Date.parse(time.dateTime || time.getAttribute('datetime') || '');
     const timestamp = Math.floor(millis / 1000);
     const attachments = [],
       posters = [];
     const photos = Array.from(article.querySelectorAll('[data-testid="tweetPhoto"]')).filter(
-      node => node.closest('article') === article && !node.closest('[role="link"]:not(a),[data-testid="quoteTweet"]'),
+      node => belongsToPost(article, node),
     );
     const readyPhotos = new Set<Element>();
     for (const img of article.querySelectorAll<HTMLImageElement | HTMLVideoElement>(
-      '[data-testid="tweetPhoto"] img,video',
+      '[data-testid="tweetPhoto"] img,img[src^="https://pbs.twimg.com/media/"],video',
     )) {
-      if (
-        img.closest('article') !== article ||
-        img.closest('[role="link"]:not(a),[data-testid="quoteTweet"]')
-      )
-        continue;
+      if (!belongsToPost(article, img)) continue;
       try {
         if (img.tagName === 'VIDEO') {
           const urls = [
@@ -150,23 +227,22 @@ export function capturePosts(doc: Document, url: string, handle?: string): Captu
       Array.from(article.querySelectorAll('div[role="link"]')).find(el =>
         el.querySelector('[data-testid="User-Name"], [data-testid="tweetText"], a[href*="/status/"], time'));
     const quote = card && Array.from(card.querySelectorAll('a[href]')).map(a => xPermalink(a.getAttribute('href')!)).find(Boolean);
-    if (quote && quote.id !== match[2] && !content?.includes(quote.url)) parts.push(quote.url);
+    if (quote && quote.id !== post.id && !content?.includes(quote.url)) parts.push(quote.url);
     // Nothing readable means X's page changed or the post is still loading. Its permalink stands in, marked
     // truncated, so the background takes the public original's text or leaves the post out.
     const unreadable = !text && !parts.length;
-    if (unreadable) parts.push('https://x.com/' + handle + '/status/' + match[2]);
-    if (Number.isFinite(timestamp))
-      posts.push({
-        id: match[2],
-        author: handle,
-        ...(card ? {hasQuoteCard:true} : {}),
-        ...(truncated || unreadable ? {truncated:true} : {}),
-        ...(audience ? { visibility: 'private' as const } : {}),
-        time: timestamp,
-        ...(millis % 1000 ? { timeMs: millis } : {}),
-        ...(posters.length ? { posters } : {}),
-        text: parts.join('\n\n'),
-      });
+    if (unreadable) parts.push('https://x.com/' + handle + '/status/' + post.id);
+    posts.push({
+      id: post.id,
+      author: handle,
+      ...(card ? {hasQuoteCard:true} : {}),
+      ...(truncated || unreadable ? {truncated:true} : {}),
+      ...(audience ? { visibility: 'private' as const } : {}),
+      time: timestamp,
+      ...(millis % 1000 ? { timeMs: millis } : {}),
+      ...(posters.length ? { posters } : {}),
+      text: parts.join('\n\n'),
+    });
   }
   return posts;
 }

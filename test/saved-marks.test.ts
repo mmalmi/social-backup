@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
-import { article } from './fixtures.ts';
+import { article, currentArticle } from './fixtures.ts';
 import { createSavedMarks } from '../src/saved-marks.ts';
 
 const MARK = '[data-social-backup-saved]';
@@ -33,7 +33,7 @@ function fire(node: Element, type: 'click' | 'keydown', key?: string) {
 
 test('X marks only the user’s own saved posts, and a click on the mark opens the public copy', async (t) => {
   const bar = '<div role="group"><button>Like</button></div>';
-  const doc = page(t, 'https://x.com/home', article('me', '1', 'Saved', bar) + article('me', '2', 'Not yet', bar) + article('bob', '3', 'Theirs', bar));
+  const doc = page(t, 'https://x.com/home', currentArticle('me', '1', 'Saved') + article('me', '2', 'Not yet', bar) + article('bob', '3', 'Theirs', bar));
   const store = backup(['1', '3']);
   const marks = createSavedMarks('x', store.ask, store.open, doc);
   marks.scan('me');
