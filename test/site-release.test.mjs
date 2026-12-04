@@ -10,7 +10,7 @@ import { createSiteReleasePlan, runSiteRelease } from '../website/release-site.m
 
 const gatePath = fileURLToPath(import.meta.url);
 
-test('each install link downloads the matching browser archive with the package version in its name', async t => {
+test('the homepage shows the package version alongside the matching browser downloads', async t => {
   const root = await mkdtemp(join(tmpdir(), 'social-backup-site-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const dir of ['dist', 'ui', 'website/public']) await mkdir(join(root, dir), { recursive: true });
@@ -23,6 +23,8 @@ test('each install link downloads the matching browser archive with the package 
   execFileSync(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('../scripts/build-site.ts', import.meta.url))], { cwd: root });
   const site = join(root, 'website/dist');
   const { document } = parseHTML(await readFile(join(site, 'index.html'), 'utf8'));
+  assert.match(document.querySelector('.hero').textContent, /\bVersion 1\.20\.3\b/);
+  assert.match(document.querySelector('#install').textContent, /\bVersion 1\.20\.3\b/);
   const links = [...document.querySelectorAll('#install a[download]')];
   assert.equal(links.length, browsers.length);
   for (const browser of browsers) {

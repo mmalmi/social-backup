@@ -6,7 +6,7 @@ await rm(output, { recursive: true, force: true });
 await mkdir(output + '/downloads', { recursive: true });
 await cp('website/public', output, { recursive: true });
 await copyFile('ui/icon.svg', output + '/icon.svg');
-let index = await readFile(output + '/index.html', 'utf8');
+let index = (await readFile(output + '/index.html', 'utf8')).replaceAll('{{version}}', version);
 const redirects = [];
 for (const browser of ['chrome', 'firefox', 'safari']) {
   const base = `social-backup-${browser}`;
