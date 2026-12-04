@@ -102,8 +102,14 @@ export async function checkMediaSource(db: Archive, ref: MediaReference, url: st
   await tx.done;
 }
 
-export function withBlossomCopy(file: MediaFile, server: string, url: string): MediaFile {
-  return { ...file, copies: [...new Set([...file.copies, server])], copyUrls: { ...file.copyUrls, [server]: url } };
+export function withBlossomCopy(file: MediaFile, server: string, url: string, verifiedPostUrl?: string): MediaFile {
+  const copy = { ...file, copies: [...new Set([...file.copies, server])], copyUrls: { ...file.copyUrls, [server]: url } };
+  if (verifiedPostUrl) copy.postUrls = { ...file.postUrls, [server]: verifiedPostUrl };
+  else if (file.postUrls?.[server] && file.copyUrls?.[server] !== url) {
+    copy.postUrls = { ...file.postUrls };
+    delete copy.postUrls[server];
+  }
+  return copy;
 }
 
 // Keep the request timeout and the account's cancellation signal active through the response body.

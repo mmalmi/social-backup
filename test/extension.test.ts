@@ -2732,6 +2732,7 @@ test('X images are archived locally, retried on the selected Blossom server and 
       Object.defineProperty(page, 'url', { value: String(url) });
       return page;
     }
+    if (String(url) === cdnURL) assert.fail('A complete upload receipt needs no extra request.');
     if (String(url) === source) {
       downloads++;
       return new Response(image, { headers: { 'Content-Type': 'image/png' } });
@@ -2820,7 +2821,7 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
   const bytes = new Uint8Array(await readFile('test/fixtures/clip.mp4'));
   const hash = createHash('sha256').update(bytes).digest('hex');
   const receipt = 'https://cdn.video-backup.example/storage/' + hash;
-  const copy = server + '/' + hash + '.mp4';
+  const copy = receipt + '.mp4';
   const source = 'https://video.twimg.com/ext_tw_video/42/clip.mp4?tag=1';
   const metaSource = 'https://scontent.xx.fbcdn.net/v/clip?token=verified';
   const facebook = 'https://www.facebook.com/alice';
@@ -2859,6 +2860,10 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
       const page = new Response(html, { headers: { 'Content-Type': 'text/html' } });
       Object.defineProperty(page, 'url', { value: url });
       return page;
+    }
+    if (url === copy) {
+      assert.equal(init.method, 'HEAD');
+      return new Response(null, { headers: { 'content-length': String(bytes.length) } });
     }
     if (url === source || url === metaSource) {
       assert.equal(init.credentials, 'omit');
@@ -2908,6 +2913,7 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
       assert.equal((await db.get('mediaRefs', [id!, copy]))?.status, 'saved');
     }
     assert.equal(uploads, 1);
+    assert.equal(requests.filter(url => url === copy).length, 1);
     assert.equal(requests.filter(url => url === source).length, 1);
     assert.equal(requests.filter(url => url === metaSource).length, 1);
     const page = await archivePage(t, installPageStorage);

@@ -101,6 +101,8 @@ export interface MediaFile {
   blocks: string[];
   copies: string[];
   copyUrls?: Record<string, string>;
+  /** Public post links accepted from a matching upload receipt. */
+  postUrls?: Record<string, string>;
 }
 export interface IndexPointer {
   hash: string;
@@ -116,6 +118,9 @@ export interface BlossomDelivery {
   server: string;
   check: boolean;
   capturedVideo?: boolean;
+  forPost?: boolean;
+  /** Keep the returned URL across retries of an extensionless link. */
+  receipt?: string;
   attempts: number;
   retryAt?: number;
   error?: string;

@@ -345,7 +345,7 @@ async function processMedia(signal: AbortSignal) {
       const hash = ref.sha256 ?? (await db.get('mediaRefs', [ref.eventId, ref.url]))?.sha256;
       if (hash) videoHashes.add(hash);
     }
-    await queueBlossom(db, videoHashes, servers, false, true);
+    await queueBlossom(db, videoHashes, servers, { forPost: true, capturedVideo: true });
     const drafts = conf.capture ? (await db.getAll('drafts')).filter(post =>
       !('source' in post) && post.visibility === 'public' && post.author === conf.handle) : [];
     const sources = new Set(drafts.flatMap(post => xImageURLs(post.text)));
@@ -355,7 +355,7 @@ async function processMedia(signal: AbortSignal) {
       const hash = await cacheXImage(db, source, servers[0], conf.mediaMiB ?? DEFAULT_MEDIA_MIB, signal);
       if (hash) queuedImages.add(hash);
     }
-    await queueBlossom(db, queuedImages, servers, false);
+    await queueBlossom(db, queuedImages, servers, { forPost: true });
     await deliverBlossom(db, servers, {
       captureHandle: conf.capture ? conf.handle : undefined,
       settings: conf,
@@ -376,7 +376,7 @@ async function processMedia(signal: AbortSignal) {
       },
     });
     // A source can be unavailable or the user may have selected only local mirrors.
-    if (!changing && !signal.aborted && videos.length && await write(() => signDrafts(db))) void kick();
+    if (!changing && !signal.aborted && (queuedImages.size || videos.length) && await write(() => signDrafts(db))) void kick();
   } finally {
     db.close();
   }
@@ -1818,8 +1818,8 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         for (const ref of await activeVideoRefs(db, conf, refs))
           if (ref.sha256 && !signed.has(ref.sha256)) videos.add(ref.sha256);
         const servers = mediaServers(conf);
-        const count = await queueBlossom(db, signed, servers, true, false, !msg.hash) +
-          await queueBlossom(db, videos, servers, true, true, !msg.hash);
+        const count = await queueBlossom(db, signed, servers, { check: true, resetServerRetry: !msg.hash }) +
+          await queueBlossom(db, videos, servers, { check: true, capturedVideo: true, resetServerRetry: !msg.hash });
         kickMedia();
         return count;
       }

@@ -1,5 +1,4 @@
 import { blossomHash, publicMediaURL } from './media-refs.ts';
-import { getExtension } from 'nostr-tools/nipb7';
 import { applyQuotes, type QuoteLink } from './quotes.ts';
 import { finalizeEvent, type Event } from 'nostr-tools/pure';
 import type { Archive, Capture, Entry, SocialCapture } from './types.ts';
@@ -22,16 +21,6 @@ function isXImage(link: string) {
 }
 export function publicCopyURL(value: string) {
   return publicMediaURL(value) && !isXImage(value) && new URL(value).hostname !== 'video.twimg.com' && !isMetaMedia(value);
-}
-
-function postMediaExtension(mime: string | undefined, source: string) {
-  const extension = getExtension(mime ?? '');
-  if (extension) return extension;
-  const original = new URL(source);
-  const format = mime?.startsWith('image/') ? mime.slice(6) :
-    original.searchParams.get('format') ?? original.pathname.match(/\.([a-z0-9]+)$/i)?.[1] ?? '';
-  return /^(avif|bmp|gif|heic|heif|jpe?g|png|tiff?|webp|mp4|mov|ogv|webm)$/i.test(format)
-    ? '.' + format.toLowerCase() : '.bin';
 }
 
 export function xImageURLs(text: string) {
@@ -65,16 +54,8 @@ export async function readyCaptureEntry(
     const hash = ref?.sha256 ?? saved?.hash;
     if (!hash) return;
     const file = await db.get('mediaFiles', hash);
-    const publicUrls = publicServers.flatMap(server => {
-      const receipt = file?.copyUrls?.[server] ?? (saved?.server === server ? saved.url : undefined);
-      if (!receipt || !publicCopyURL(receipt)) return [];
-      const url = new URL(receipt);
-      if (blossomHash(url) !== hash) return [];
-      if (!url.pathname.toLowerCase().endsWith('/' + hash)) return [receipt];
-      // BUD-01 guarantees /<hash>.<ext> on the Blossom server. A receipt's CDN may use opaque paths.
-      if (!publicCopyURL(server)) return [];
-      return [new URL('/' + hash + postMediaExtension(file?.mime, source), server).href];
-    });
+    const publicUrls = publicServers.map(server => file?.postUrls?.[server])
+      .filter((url): url is string => !!url && publicCopyURL(url) && blossomHash(new URL(url)) === hash);
     const [url = video && !publicServers.length ? source : undefined, ...mirrors] = [...new Set(publicUrls)];
     if (!url) return;
     urls.set(source, url);
@@ -121,7 +102,7 @@ export async function cacheXImage(
     if (!result.mime?.startsWith('image/'))
       throw Error('The X image source did not return an image.');
     const file = await storeDownloadedFile(db, blocks, result);
-    await db.put('xMedia', { hash: file.sha256, server }, source);
+    await db.put('xMedia', previous?.hash === file.sha256 ? previous : { hash: file.sha256, server }, source);
     return file.sha256;
   } catch (error) {
     signal.throwIfAborted();
