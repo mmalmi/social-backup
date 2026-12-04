@@ -6,7 +6,7 @@ import { sha256 } from '@hashtree/core';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { unzipSync, strFromU8 } from 'fflate';
 import { append, dump, openArchive, saveSocialCaptures, stagePosts } from '../src/archive.ts';
-import { backupMedia, readMediaFile, putBlossom } from '../src/media-files.ts';
+import { backupMedia, checkMediaSource, readMediaFile, putBlossom, reconcileMediaRefs } from '../src/media-files.ts';
 import { mediaReferences } from '../src/media-refs.ts';
 import { deliverBlossom, queueBlossom } from '../src/blossom-sync.ts';
 import { shareableMediaHashes } from '../src/legacy-x.ts';
@@ -50,7 +50,10 @@ test('video drafts retry temporary errors, respect the size limit, and recheck v
     const delivery = {
       settings,
       signal: new AbortController().signal,
-      fetcher: async () => { uploads++; return new Response(null, { status: 500 }); },
+      fetcher: async (_url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'HEAD') return new Response(null, { status: 404 });
+        uploads++; return new Response(null, { status: 500 });
+      },
       authorize: async () => {
         signatures++;
         await stagePosts(db, [{ ...post, visibility: 'private' }]);
@@ -124,6 +127,7 @@ test('a failed original falls back to Blossom, survives reopen and restores a mu
   db = await openArchive(name);
   const other = event('blossom:' + digest + '.jpg?xs=other.example');
   await append(db, [{ event: other }, { event: event('same URL ' + photo) }], pubkey);
+  assert.equal((await db.get('mediaRefs', [other.id, 'blossom:' + digest + '.jpg?xs=other.example']))?.sha256, digest);
   let attempted = false;
   assert.deepEqual(
     await backupMedia(db, {
@@ -132,7 +136,7 @@ test('a failed original falls back to Blossom, survives reopen and restores a mu
         throw Error('offline');
       },
     }),
-    { saved: 2, unavailable: 0 },
+    { saved: 1, unavailable: 0 },
   );
   assert.equal(attempted, false);
   const zip = unzipSync(await dump(db, pubkey));
@@ -286,4 +290,98 @@ test('Blossom sync recovers missing public and loopback copies from local Hashtr
   } finally {
     db.close();
   }
+});
+
+test('already uploaded media is reconciled per hash and per server without another upload', async () => {
+  const db = await openArchive(crypto.randomUUID());
+  const server = 'https://stored.example', second = 'https://other.example';
+  const exact = server + '/' + digest + '.jpg';
+  const note = event(exact);
+  const signal = new AbortController().signal;
+  try {
+    await append(db, [{ event: note }], pubkey);
+    await backupMedia(db, { fetcher: async () => new Response(body, {headers: {'Content-Type':'image/jpeg'}}) });
+    const alias = event('https://example.com/alternate.jpg', [['imeta', 'url https://example.com/alternate.jpg', 'x ' + digest]]);
+    await append(db, [{ event: alias }], pubkey);
+    assert.equal((await db.get('mediaRefs', [alias.id, 'https://example.com/alternate.jpg']))?.status, 'saved');
+    const repeatedURL = event('Previous attachment https://example.com/alternate.jpg');
+    await append(db, [{event: repeatedURL}], pubkey);
+    const [ref] = await db.getAllFromIndex('mediaRefs', 'url', exact);
+    const old = { ...ref, status: 'pending' as const, sha256: undefined };
+    await db.put('mediaRefs', old);
+    await reconcileMediaRefs(db, await db.getAll('mediaRefs'), await db.getAll('mediaFiles'));
+    assert.equal((await db.get('mediaRefs', [note.id, exact]))?.sha256, digest);
+    assert.equal((await db.get('mediaRefs', [repeatedURL.id, 'https://example.com/alternate.jpg']))?.sha256, digest);
+    await queueBlossom(db, [digest], [server, second], false);
+    const reads: string[] = [];
+    const writes: string[] = [];
+    await deliverBlossom(db, [server, second], { signal, authorize: async () => event('upload'),
+      fetcher: async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'HEAD') {
+          reads.push(url);
+          return new Response(null, {status: url === exact ? 200 : 404});
+        }
+        writes.push(url);
+        return Response.json({sha256: digest, size: body.length, url: second + '/' + digest});
+      },
+    });
+    assert.ok(reads.includes(exact));
+    assert.deepEqual(writes, [second + '/upload']);
+    assert.equal(await db.count('blossomOutbox'), 0);
+    assert.deepEqual((await db.get('mediaFiles', digest))?.copies.sort(), [second, server].sort());
+    await queueBlossom(db, [digest], [server, second], true);
+    const head: typeof fetch = async (url, init) => {
+      assert.equal(url, exact);
+      assert.equal(init?.method, 'HEAD');
+      assert.equal(init.credentials, 'omit');
+      return new Response(null, { headers: {'Content-Length': String(body.length)} });
+    };
+    await checkMediaSource(db, ref, exact, [server, second], signal, head);
+    assert.equal((await db.get('mediaRefs', [note.id, exact]))?.sourceCheck?.result, 'Copy found on stored.example');
+    assert.equal(await db.get('blossomOutbox', [digest, server]), undefined);
+    assert.ok(await db.get('blossomOutbox', [digest, second]));
+    const verifyOnly: typeof fetch = async (input, init) => {
+      assert.equal(init?.method, 'HEAD');
+      assert.equal(input, second + '/' + digest);
+      return new Response(null);
+    };
+    await deliverBlossom(db, [second], { signal, authorize: async () => { throw Error('Unexpected upload'); }, fetcher: verifyOnly });
+    assert.equal(await db.count('blossomOutbox'), 0);
+    await queueBlossom(db, [digest], [server], true);
+    await deliverBlossom(db, [server], {
+      signal, authorize: async () => { throw Error('Unexpected upload'); },
+      fetcher: async (_url, init) => {
+        assert.equal(init?.method, 'HEAD');
+        return new Response(null, {status: 405});
+      },
+    });
+    assert.equal((await db.get('mediaFiles', digest))?.copyUrls?.[server], exact);
+    assert.equal(await db.count('blossomOutbox'), 0);
+  } finally { db.close(); }
+});
+
+test('a checked link counts as a remote copy only on its Blossom server, and a verified download keeps its receipt', async () => {
+  const db = await openArchive(crypto.randomUUID());
+  const server = 'https://stored.example', other = 'https://other.example';
+  const url = server + '/' + digest + '.jpg', note = event(url);
+  try {
+    await append(db, [{ event: note }], pubkey);
+    const [ref] = await db.getAll('mediaRefs');
+    const check = (servers: string[], headers: Record<string, string>) =>
+      checkMediaSource(db, ref, url, servers, new AbortController().signal, async () => new Response(null, { headers }));
+    const read = () => db.get('mediaRefs', [note.id, url]);
+    await check([other], { 'Content-Type': 'image/jpeg' });
+    assert.equal((await read())?.sourceCheck?.result, 'Source reachable');
+    assert.equal((await read())?.sourceCheck?.server, undefined);
+    await check([server], { 'Content-Type': 'text/html' });
+    assert.equal((await read())?.sourceCheck?.server, undefined);
+    await check([server], { 'Content-Type': 'image/jpeg' });
+    assert.equal((await read())?.sourceCheck?.server, server);
+    assert.equal(await db.count('mediaFiles'), 0);
+    await backupMedia(db, { servers: [server, other], fetcher: async () => new Response(body) });
+    assert.deepEqual((await db.get('mediaFiles', digest))?.copyUrls, { [server]: url });
+    await queueBlossom(db, [digest], [server, other], false);
+    assert.deepEqual(await db.getAllKeys('blossomOutbox'), [[digest, other]]);
+  } finally { db.close(); }
 });

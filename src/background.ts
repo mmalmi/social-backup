@@ -1783,13 +1783,16 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       }
       case 'syncBlossom': {
         if (!(await sessionKey())) throw Error('Sign in with your secret key to sync media.');
-        const refs = await db.getAll('mediaRefs');
+        if (msg.hash !== undefined && (typeof msg.hash !== 'string' || !/^[a-f0-9]{64}$/.test(msg.hash)))
+          throw Error('Choose a saved file.');
+        const refs = msg.hash ? await db.getAllFromIndex('mediaRefs', 'sha256', msg.hash) : await db.getAll('mediaRefs');
         const signed = await shareableMediaHashes(db, refs);
         const videos = new Set<string>();
         for (const ref of await activeVideoRefs(db, conf, refs))
           if (ref.sha256 && !signed.has(ref.sha256)) videos.add(ref.sha256);
         const servers = mediaServers(conf);
-        const count = await queueBlossom(db, signed, servers, true) + await queueBlossom(db, videos, servers, true, true);
+        const count = await queueBlossom(db, signed, servers, true, false, !msg.hash) +
+          await queueBlossom(db, videos, servers, true, true, !msg.hash);
         kickMedia();
         return count;
       }

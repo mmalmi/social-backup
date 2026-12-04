@@ -7,7 +7,7 @@ import { HashTree, sha256 } from '@hashtree/core';
 import { DexieStore } from '@hashtree/dexie';
 import { encodeAuthorizationHeader } from 'nostr-tools/nipb7';
 import { hex, unhex } from './model.ts';
-import { blossomHash, httpsURL, isLoopback } from './media-refs.ts';
+import { blossomHash, httpsURL, isBlossomFileURL, isLoopback, localMediaRef } from './media-refs.ts';
 
 type Progress = (done: number, total: number) => void;
 interface DownloadOptions {
@@ -26,6 +26,85 @@ interface BackupOptions extends Partial<Omit<DownloadOptions, 'maxBytes'>> {
 
 export const openMediaBlocks = (db: Pick<Archive, 'name'>) => new DexieStore(db.name + '-media');
 export const DEFAULT_MEDIA_MIB = 64;
+
+// Earlier imports could leave a reference pending even when another post had backed up the same hash.
+export async function reconcileMediaRefs(db: Archive, refs: MediaReference[], files: MediaFile[]) {
+  const unlinked = refs.filter(ref => !ref.sha256 && !ref.invalidHash);
+  if (!unlinked.length || !files.length) return;
+  const byHash = new Map(files.map(file => [file.sha256, file]));
+  // A bare URL can be shared by multiple posts. Only reuse it when every saved occurrence agrees.
+  const byURL = new Map<string, string | undefined>();
+  function remember(url: string, hash: string) {
+    byURL.set(url, byURL.has(url) && byURL.get(url) !== hash ? undefined : hash);
+  }
+  for (const ref of refs) if (ref.sha256 && !ref.invalidHash) remember(ref.url, ref.sha256);
+  for (const file of files) for (const url of Object.values(file.copyUrls ?? {})) remember(url, file.sha256);
+  const knownFile = (ref: MediaReference) => byHash.get(ref.expected ?? byURL.get(ref.url) ?? '');
+  const missing = unlinked.filter(ref => knownFile(ref));
+  if (!missing.length) return;
+  const tx = db.transaction('mediaRefs', 'readwrite');
+  for (const ref of missing) {
+    const current = await tx.store.get([ref.eventId, ref.url]);
+    if (!current) continue;
+    const linked = localMediaRef(current, knownFile(current));
+    if (linked !== current) await tx.store.put(linked);
+    Object.assign(ref, linked);
+  }
+  await tx.done;
+}
+
+export function mediaSourceURL(ref: MediaReference, servers: string[]) {
+  const source = httpsURL(ref.url);
+  if (source) return source.href;
+  if (ref.url.startsWith('blossom:') && !ref.invalidHash && ref.expected) {
+    const server = ref.servers[0] ?? servers[0];
+    if (server) return new URL('/' + ref.expected, server).href;
+  }
+  if (URL.canParse(ref.url)) {
+    const url = new URL(ref.url);
+    if (url.protocol === 'http:' && !url.username && !url.password && isLoopback(url) && servers.includes(url.origin)) return url.href;
+  }
+}
+
+/** User-requested availability check. A HEAD response is separate from a local file or a Blossom receipt. */
+export async function checkMediaSource(db: Archive, ref: MediaReference, url: string, servers: string[], signal: AbortSignal, fetcher = fetch) {
+  let result: string;
+  let response: Response | undefined;
+  try {
+    response = await accountFetch(signal, fetcher)(url, { method: 'HEAD', credentials: 'omit', redirect: 'error',
+      referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    if (response.ok) result = response.headers.get('content-type')?.toLowerCase().includes('text/html')
+      ? 'Source returned a web page' : 'Source reachable';
+    else result = [405, 501].includes(response.status) ? 'Server does not support link checks' : 'Link check returned HTTP ' + response.status;
+  } catch { signal.throwIfAborted(); result = 'Could not reach the source without cookies'; }
+  signal.throwIfAborted();
+  const tx = db.transaction(['mediaRefs', 'mediaFiles', 'blossomOutbox'], 'readwrite');
+  const refs = tx.objectStore('mediaRefs');
+  const current = await refs.get([ref.eventId, ref.url]);
+  if (current) {
+    const source = new URL(url), hash = current.sha256 ?? current.expected;
+    let server: string | undefined;
+    if (hash && !current.invalidHash && servers.includes(source.origin) && isBlossomFileURL(source, hash) &&
+        result === 'Source reachable' && response?.status === 200) {
+      const files = tx.objectStore('mediaFiles'), file = await files.get(hash);
+      const length = response.headers.get('Content-Length');
+      if (!file || length === null || Number(length) === file.size) {
+        server = source.origin;
+        result = 'Copy found on ' + source.host;
+        if (file) {
+          await files.put(withBlossomCopy(file, source.origin, url));
+          await tx.objectStore('blossomOutbox').delete([hash, source.origin]);
+        }
+      } else result = 'Source size differs from the saved file';
+    }
+    await refs.put({ ...current, sourceCheck: { url, at: Date.now(), result, server } });
+  }
+  await tx.done;
+}
+
+export function withBlossomCopy(file: MediaFile, server: string, url: string): MediaFile {
+  return { ...file, copies: [...new Set([...file.copies, server])], copyUrls: { ...file.copyUrls, [server]: url } };
+}
 
 // Keep the request timeout and the account's cancellation signal active through the response body.
 export function accountFetch(signal: AbortSignal, fetcher = fetch): typeof fetch {
@@ -112,13 +191,14 @@ async function fetchAttachment(
       if (!source || tried.has(url)) continue;
       tried.add(url);
       try {
-        return await download(
+        const downloaded = await download(
           url,
           ref.expected || blossomHash(source),
           maxBytes,
           fetcher,
           ref.error?.includes('SHA-256 mismatch'),
         );
+        return { ...downloaded, source };
       } catch (error) {
         signal?.throwIfAborted();
         cause = error;
@@ -202,10 +282,18 @@ async function saveReference(
     }
     hash = result.hash;
     const stored = await storeDownloadedFile(db, blocks, { ...result, mime: result.mime || ref.mime });
-    if (video && result.mime && stored.mime !== result.mime) {
-      const tx = db.transaction('mediaFiles', 'readwrite');
-      const current = await tx.store.get(hash);
-      if (current) await tx.store.put({ ...current, mime: result.mime });
+    const { source } = result;
+    const confirmed = (options.servers ?? [options.server]).includes(source.origin) && isBlossomFileURL(source, hash);
+    const mime = video && result.mime !== stored.mime ? result.mime : undefined;
+    if (confirmed || mime) {
+      const tx = db.transaction(['mediaFiles', 'blossomOutbox'], 'readwrite');
+      const files = tx.objectStore('mediaFiles');
+      const current = await files.get(hash);
+      if (current) {
+        const file = mime ? { ...current, mime } : current;
+        await files.put(confirmed ? withBlossomCopy(file, source.origin, source.href) : file);
+        if (confirmed) await tx.objectStore('blossomOutbox').delete([hash, source.origin]);
+      }
       await tx.done;
     }
   }

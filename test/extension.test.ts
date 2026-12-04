@@ -1328,6 +1328,13 @@ test('tabbed archive backs up a media attachment and scopes uploads to its saved
   await until(() => id('notice').textContent === 'Media sync queued.');
   await until(async () => (await db.get('mediaFiles', file.sha256))?.copies.includes(server));
   assert.deepEqual((await db.get('mediaFiles', file.sha256))?.copies, [server]);
+  await db.put('blossomOutbox', {hash: file.sha256, server, check: true, attempts: 0});
+  tab('#account');
+  await until(() => page.document.querySelector('a[aria-current="page"]')?.getAttribute('href') === '#account');
+  tab('#media');
+  await until(() => id('mediaList').textContent.includes('Saved on media.example'));
+  assert.equal(id('blossomStatus').textContent.trim(), 'media.example · 1 saved');
+  assert.doesNotMatch(id('mediaList').textContent, /pending|waiting to check|retry queued/i);
 });
 test('Welcome creates a recoverable profile, logs out, isolates accounts and deletes only the confirmed archive', async (t) => {
   const previous = await success('status');
@@ -2728,6 +2735,7 @@ test('X images are archived locally, retried on the selected Blossom server and 
       downloads++;
       return new Response(image, { headers: { 'Content-Type': 'image/png' } });
     }
+    if (init.method === 'HEAD') return new Response(null, {status: 404});
     uploads++;
     if (String(url) === 'https://blossom.band/upload') {
       await gate.promise;
@@ -2855,6 +2863,7 @@ test('verified video bytes reach Blossom, new posts use its URL, and an old sign
       assert.equal(init.referrerPolicy, 'no-referrer');
       return new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } });
     }
+    if (init.method === 'HEAD') return new Response(null, {status: 404});
     assert.equal(url, server + '/upload');
     assert.equal(init.method, 'PUT');
     const headers = new Headers(init.headers);

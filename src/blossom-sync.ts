@@ -1,9 +1,9 @@
-import type { Archive, BlossomDelivery, Settings } from './types.ts';
+import type { Archive, BlossomDelivery, MediaFile, Settings } from './types.ts';
 import { errorMessage } from './types.ts';
-import { openMediaBlocks, putBlossom, readMediaFile, BlossomResponseError } from './media-files.ts';
+import { openMediaBlocks, putBlossom, readMediaFile, withBlossomCopy, BlossomResponseError } from './media-files.ts';
 import { xImageURLs, publicCopyURL } from './capture-media.ts';
 import { activeVideoRefs } from './capture-videos.ts';
-import { publicMediaURL } from './media-refs.ts';
+import { isBlossomFileURL, publicMediaURL } from './media-refs.ts';
 import { shareableMediaHashes } from './legacy-x.ts';
 import type { Event } from 'nostr-tools/pure';
 
@@ -14,9 +14,10 @@ export async function queueBlossom(
   servers: string[],
   check: boolean,
   capturedVideo = false,
+  resetServerRetry = check,
 ) {
   const tx = db.transaction(['mediaFiles', 'blossomOutbox', 'meta'], 'readwrite');
-  if (check) for (const server of servers) tx.objectStore('meta').delete(['blossomRetry', server]);
+  if (resetServerRetry) for (const server of servers) tx.objectStore('meta').delete(['blossomRetry', server]);
   let count = 0;
   for (const hash of hashes) {
     const file = await tx.objectStore('mediaFiles').get(hash);
@@ -31,6 +32,40 @@ export async function queueBlossom(
   }
   await tx.done;
   return count;
+}
+
+// A server can return a CDN URL or a filename extension in its receipt. Check that exact link as well as /<hash>.
+async function findCopy(db: Archive, file: MediaFile, server: string, fetcher: typeof fetch) {
+  const canonical = new URL('/' + file.sha256, server).href;
+  let preferred = file.copyUrls?.[server];
+  if (!preferred) {
+    const refs = await db.getAllFromIndex('mediaRefs', 'sha256', file.sha256);
+    preferred = refs.find(ref => {
+      if (!URL.canParse(ref.url)) return false;
+      const url = new URL(ref.url);
+      return url.origin === server && isBlossomFileURL(url, file.sha256);
+    })?.url;
+  }
+  let missing = true;
+  for (const url of new Set([preferred ?? canonical, canonical])) {
+    try {
+      const response = await fetcher(url, { method: 'HEAD', cache: 'no-store', credentials: 'omit',
+        redirect: 'error', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(15000) });
+      if (response.ok) {
+        const length = response.headers.get('Content-Length');
+        if (response.status === 200 && (length === null || Number(length) === file.size) &&
+            (!response.headers.get('Content-Type')?.toLowerCase().includes('text/html') || file.mime === 'text/html'))
+          return { url, missing: false };
+        throw Error('The server returned unexpected file headers.');
+      }
+      if (![404, 410].includes(response.status)) missing = false;
+      if (![401, 403, 404, 405, 410, 501].includes(response.status)) throw new BlossomResponseError('check', response);
+    } catch (error) {
+      if (url === canonical || (error instanceof BlossomResponseError && error.status === 429)) throw error;
+      missing = false;
+    }
+  }
+  return { url: undefined, missing };
 }
 
 export async function deliverBlossom(
@@ -65,14 +100,14 @@ export async function deliverBlossom(
   async function deliver(row: BlossomDelivery) {
     const { hash, server } = row;
     const key: [string, string] = [hash, server];
-    if (!row.capturedVideo && !allowed.has(hash)) return;
-    if ((row.retryAt ?? 0) > Date.now()) return;
     const file = await db.get('mediaFiles', hash);
-    if (!file) {
+    if (!file || (!row.check && file.copies.includes(server))) {
       await db.delete('blossomOutbox', key);
       return;
     }
-    let url = file.copyUrls?.[server];
+    if (!row.capturedVideo && !allowed.has(hash)) return;
+    if ((row.retryAt ?? 0) > Date.now()) return;
+    let url: string | undefined;
     try {
       // Recheck the public draft or signed source after reading potentially large local files.
       // A retry can outlive a capture setting or an audience change.
@@ -80,21 +115,23 @@ export async function deliverBlossom(
         db, options.settings, await db.getAllFromIndex('mediaRefs', 'sha256', hash),
       )).length > 0;
       if (row.capturedVideo && !await videoAllowed()) return;
-      let present = false;
-      if (row.check) {
-        const response = await options.fetcher(new URL('/' + hash, server).href, {
-          method: 'HEAD',
-          cache: 'no-store',
-          redirect: 'error',
-          credentials: 'omit',
-          referrerPolicy: 'no-referrer',
-          signal: AbortSignal.timeout(15000),
-        });
-        if (response.ok) present = true;
-        else if (![401, 403, 404, 410, 405, 501].includes(response.status))
-          throw new BlossomResponseError('check', response);
-      }
-      if (!present) {
+      // An earlier PUT can have succeeded even when its response or local receipt was lost.
+      const copy = await findCopy(db, file, server, options.fetcher);
+      url = copy.url;
+      // Some servers accept uploads but reject HEAD. Keep their existing receipt until a check confirms removal.
+      if (!url && !copy.missing && file.copies.includes(server))
+        url = file.copyUrls?.[server] ?? new URL('/' + hash, server).href;
+      if (!url) {
+        if (file.copies.includes(server) && copy.missing) {
+          const tx = db.transaction('mediaFiles', 'readwrite');
+          const current = await tx.store.get(hash);
+          if (current) {
+            const copyUrls = { ...current.copyUrls };
+            delete copyUrls[server];
+            await tx.store.put({ ...current, copies: current.copies.filter(s => s !== server), copyUrls });
+          }
+          await tx.done;
+        }
         const bytes = await readMediaFile(blocks, file);
         const auth = await options.authorize(hash, server);
         if (row.capturedVideo && !await videoAllowed()) return;
@@ -121,13 +158,7 @@ export async function deliverBlossom(
     const tx = db.transaction(['mediaFiles', 'blossomOutbox'], 'readwrite');
     const current = await tx.objectStore('mediaFiles').get(hash);
     if (current)
-      await tx
-        .objectStore('mediaFiles')
-        .put({
-          ...current,
-          copies: [...new Set([...current.copies, server])],
-          copyUrls: { ...current.copyUrls, [server]: url },
-        });
+      await tx.objectStore('mediaFiles').put(withBlossomCopy(current, server, url));
     await tx.objectStore('blossomOutbox').delete(key);
     await tx.done;
     await options.onCopy?.(hash, server, url);

@@ -18,7 +18,7 @@ import {
 import type { Archive, Entry } from './types.ts';
 import { compactHistoryIndex, INDEX_SWEEP_BYTES, reachableNewBlocks, readOnlyStore, readRoot, withIndexSnapshot } from './blocks.ts';
 import { historyRow, isHistoryKind, pruneEventHistory, queueHistoryDelivery } from './event-history.ts';
-import { mediaReferences } from './media-refs.ts';
+import { localMediaRef, mediaReferences } from './media-refs.ts';
 import { hex, isOwnEvent, PUBLIC_POST_KINDS } from './model.ts';
 
 export const localArchive = localIndexSource('archive');
@@ -147,11 +147,8 @@ async function commit(
   for (const { event, source, targets, posters, announce } of entries) {
     if (fresh.has(event.id)) {
       for (const ref of mediaReferences(event, posters)) {
-        if (source && ref.expected && !ref.invalidHash && await tx.objectStore('mediaFiles').getKey(ref.expected)) {
-          ref.sha256 = ref.expected;
-          ref.status = ref.poster ? 'poster only' : 'saved';
-        }
-        tx.objectStore('mediaRefs').put(ref);
+        const file = ref.expected && !ref.invalidHash ? await tx.objectStore('mediaFiles').get(ref.expected) : undefined;
+        tx.objectStore('mediaRefs').put(localMediaRef(ref, file));
       }
     }
     if (source) {

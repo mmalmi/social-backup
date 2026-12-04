@@ -88,6 +88,7 @@ export interface MediaReference {
   servers: string[];
   fallbacks: string[];
   status: 'pending' | 'saved' | 'unavailable' | 'poster only';
+  sourceCheck?: { url: string; at: number; result: string; server?: string };
   sha256?: string;
   error?: string;
 }
@@ -292,7 +293,7 @@ export interface Payloads extends WalletRPC {
   deleteAccount: { pubkey: string; confirmed: boolean };
   lock: {};
   sync: {};
-  syncBlossom: {};
+  syncBlossom: { hash?: string };
   rescan: {};
   publishIndex: {};
   broadcast: {};

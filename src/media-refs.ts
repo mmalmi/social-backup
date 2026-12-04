@@ -1,5 +1,5 @@
 import type { Event } from 'nostr-tools/pure';
-import type { MediaReference } from './types.ts';
+import type { MediaFile, MediaReference } from './types.ts';
 import { parseBlossomURI } from 'nostr-tools/nipb7';
 
 export const DEFAULT_BLOSSOM_SERVER = 'https://blossom.band';
@@ -21,6 +21,18 @@ export function httpsURL(value?: string) {
 
 export function blossomHash(url: URL) {
   return /\/([0-9a-f]{64})(?:\.[a-z0-9]+)?$/i.exec(url.pathname)?.[1].toLowerCase();
+}
+
+export function isBlossomFileURL(url: URL, hash: string) {
+  return !url.username && !url.password && !url.search && !url.hash &&
+    url.pathname.indexOf('/', 1) === -1 && blossomHash(url) === hash;
+}
+
+/** Only a matching file on this device establishes a local backup. A link alone does not. */
+export function localMediaRef(ref: MediaReference, file: MediaFile | undefined): MediaReference {
+  if (ref.sha256 || ref.invalidHash || !file || (ref.expected && ref.expected !== file.sha256) ||
+      (ref.videoCapture && !file.mime.startsWith('video/'))) return ref;
+  return { ...ref, sha256: file.sha256, status: ref.poster ? 'poster only' : 'saved', error: undefined, retryAt: undefined };
 }
 
 export function isLoopback(url: URL) {

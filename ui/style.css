@@ -750,6 +750,7 @@ ul:empty {
   border-top: 1px solid var(--line);
 }
 #mediaList small {
+  overflow-wrap: anywhere;
   display: block;
   color: var(--muted);
 }
