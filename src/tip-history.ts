@@ -1,4 +1,5 @@
-import { validateEvent, verifyEvent, type Event } from 'nostr-tools/pure';
+import { verifyEvent } from 'nostr-pubsub/verify';
+import { validateEvent, type Event } from 'nostr-tools/pure';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { invoiceDetails } from './bolt11.ts';

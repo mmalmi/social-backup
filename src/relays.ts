@@ -1,5 +1,6 @@
 import type { Filter } from 'nostr-tools/filter';
-import { verifyEvent, type Event } from 'nostr-tools/pure';
+import { verifyEvent } from 'nostr-pubsub/verify';
+import type { Event } from 'nostr-tools/pure';
 import type { Archive, Entry, RelayKindFilter } from './types.ts';
 import {
   HistoryCursor,

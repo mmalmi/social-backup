@@ -1,7 +1,8 @@
 import { fromHex } from '@hashtree/core';
 import type { Event, VerifiedEvent } from 'nostr-tools/pure';
 import type { Capture, RelayKindFilter } from './types.ts';
-import { getPublicKey, verifyEvent } from 'nostr-tools/pure';
+import { verifyEvent } from 'nostr-pubsub/verify';
+import { getPublicKey } from 'nostr-tools/pure';
 import { decode } from 'nostr-tools/nip19';
 
 // Eligible for public sharing. Relay downloads have their own per-account filter.
