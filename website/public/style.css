@@ -43,10 +43,10 @@ a { color: inherit; text-underline-offset: .2em; }
 a:hover, summary:hover { color: var(--blue); }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 5px; }
 .wrap { width: min(68rem, calc(100% - 3rem)); margin-inline: auto; }
-.bar, nav, .brand, footer, footer div { display: flex; align-items: center; }
+.bar, nav, .brand, .footer-row, .footer-links { display: flex; align-items: center; }
 .bar { justify-content: space-between; min-height: 5rem; border-bottom: 1px solid var(--line); }
 .brand { gap: .6rem; font-size: 1.18rem; font-weight: 700; letter-spacing: -.045em; }
-nav, footer div { gap: 1.6rem; }
+nav, .footer-links { gap: 1.6rem; }
 nav a, .brand, .button { text-decoration: none; }
 nav a { font-size: .94rem; }
 nav a, .brand { white-space: nowrap; }
@@ -110,9 +110,14 @@ pre { margin-block: 1rem; white-space: pre-wrap; background: var(--chip); paddin
 .reasons { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 2rem 2.5rem; }
 .reasons p { max-width: 30rem; }
 
-footer { gap: 1.5rem; justify-content: space-between; border-top: 1px solid var(--line); padding-block: 2.2rem; }
+footer { display: flex; flex-direction: column; gap: .9rem; border-top: 1px solid var(--line); padding-block: 2.2rem; }
+.footer-row { gap: 1rem 1.5rem; justify-content: space-between; flex-wrap: wrap; }
+.footer-links { flex-wrap: wrap; }
 footer h2 { margin: 0; font: 600 1rem/1.5 system-ui, sans-serif; letter-spacing: -.015em; }
 footer a { color: var(--blue); }
+.footer-toolkit { font-size: .85rem; }
+.footer-toolkit a { color: var(--muted); text-decoration: none; }
+.footer-toolkit a:hover { color: var(--blue); text-decoration: underline; }
 @media (max-width: 52rem) {
   .steps, .reasons { grid-template-columns: 1fr; gap: 1.5rem; }
   .steps li { padding: .15rem 0 0 2.8rem; }
@@ -127,7 +132,7 @@ footer a { color: var(--blue); }
 @media (max-width: 35rem) {
   .wrap { width: calc(100% - 2.25rem); }
   .bar { min-height: 4.25rem; }
-  nav, footer div { gap: .85rem; }
+  nav, .footer-links { gap: .85rem; }
   .brand { font-size: 1rem; gap: .4rem; }
   .brand img { width: 25px; height: 25px; }
   nav a { font-size: .875rem; }

@@ -25,6 +25,36 @@ test('the homepage shows the package version alongside the matching browser down
   const { document } = parseHTML(await readFile(join(site, 'index.html'), 'utf8'));
   assert.match(document.querySelector('.hero').textContent, /\bVersion 1\.20\.3\b/);
   assert.match(document.querySelector('#install').textContent, /\bVersion 1\.20\.3\b/);
+  const toolkitLink = document.querySelector('footer a[data-iris-toolkit-link]');
+  assert.equal(toolkitLink?.getAttribute('href'), 'https://iris.to');
+  assert.equal(toolkitLink?.textContent?.trim(), 'Iris: The Freedom Toolkit');
+  const scriptSrc = await readFile(new URL('../website/public/iris-toolkit-link.js', import.meta.url), 'utf8');
+  const runScript = (location, isFramed = false) => {
+    const dom = parseHTML('<footer><a href="https://iris.to" data-iris-toolkit-link target="_blank" rel="noopener">Iris: The Freedom Toolkit</a></footer>');
+    const win = { location };
+    win.top = isFramed ? {} : win;
+    new Function('window', 'document', scriptSrc)(win, dom.document);
+    const a = dom.document.querySelector('a[data-iris-toolkit-link]');
+    return { href: a.getAttribute('href'), target: a.getAttribute('target'), rel: a.getAttribute('rel') };
+  };
+  const owner = 'npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm';
+  assert.deepEqual(runScript({ protocol: 'https:', hostname: 'socialbackup.org', port: '', origin: 'https://socialbackup.org', pathname: '/' }), {
+    href: 'https://iris.to',
+    target: '_blank',
+    rel: 'noopener',
+  });
+  assert.deepEqual(
+    runScript({ protocol: 'http:', hostname: `nostr-backup-site.${owner}.iris.localhost`, port: '17321', origin: `http://nostr-backup-site.${owner}.iris.localhost:17321`, pathname: '/' }),
+    { href: `http://sites.${owner}.iris.localhost:17321/`, target: null, rel: null },
+  );
+  assert.deepEqual(
+    runScript({ protocol: 'htree:', hostname: owner, port: '', origin: 'null', pathname: '/nostr-backup-site' }),
+    { href: `htree://${owner}/sites`, target: null, rel: null },
+  );
+  assert.deepEqual(
+    runScript({ protocol: 'https:', hostname: 'abc123.hashtree.cc', port: '', origin: 'https://abc123.hashtree.cc', pathname: '/htree/' }, true),
+    { href: 'https://iris.to', target: '_top', rel: null },
+  );
   const links = [...document.querySelectorAll('#install a[download]')];
   assert.equal(links.length, browsers.length);
   for (const browser of browsers) {
