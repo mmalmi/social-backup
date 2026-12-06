@@ -3,7 +3,7 @@ import type { ImportResult } from './relays.ts';
 import { normalizeURL } from 'nostr-tools/utils';
 import { discardHistoryBody } from './event-history.ts';
 import { PUBLIC_POST_KINDS } from './model.ts';
-import { pool, publish } from './relays.ts';
+import { pool, publish, relayErrorMessage } from './relays.ts';
 import { compareEvents } from './reconcile.ts';
 import { canDeliverCapture } from './social.ts';
 import { drainRelayOutbox, RelayRateLimitError } from 'nostr-pubsub';
@@ -64,7 +64,7 @@ export async function deliverPending(
       progress.sent = (previous.sent ?? 0) + state.sent;
       progress.present = (previous.present ?? 0) + state.present;
       progress.failed = (previous.failed ?? 0) + state.failed;
-      if (state.error) progress.detail = state.error;
+      if (state.error) progress.detail = relayErrorMessage(url, state.error);
     },
     async missing(batch) {
       if (have && imported) {
@@ -104,6 +104,6 @@ export async function deliverPending(
   if (mode && rows.some((row) => row.broadcast)) report.push(mode);
   if (sent) report.push(`${sent} acknowledged`);
   if (present) report.push(`${present} already on relay`);
-  if (failed) report.push(`${failed} pending retry (${error})`);
+  if (failed) report.push(`${failed} pending retry (${relayErrorMessage(url, error)})`);
   return report.join(' · ');
 }

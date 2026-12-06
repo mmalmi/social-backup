@@ -64,7 +64,7 @@ import { editProfileDraft, recoverFollowDraft, validatePublicProfile, readableFi
 import { compareRawProfileEvents, readProfileFields } from '@iris/profile-events';
 import { readPage } from './relays.ts';
 import { knownFollowers } from './graph-followers.ts';
-import { importWithNegentropy, pool, publish, syncHistory } from './relays.ts';
+import { importWithNegentropy, pool, publish, relayErrorMessage, syncHistory } from './relays.ts';
 import {
   defaults,
   settings,
@@ -839,7 +839,7 @@ async function run() {
         (url, error) => {
           const progress = relayProgress.get(url)!;
           progress.phase = 'error';
-          progress.detail = reports[url] = errorMessage(error);
+          progress.detail = reports[url] = relayErrorMessage(url, error);
         },
       );
     }
@@ -899,9 +899,10 @@ async function run() {
           }
         } catch (error) {
           if (error instanceof RelayRateLimitError) throw error;
-          imported = { report: 'Import: ' + errorMessage(error) };
+          const detail = relayErrorMessage(url, error);
+          imported = { report: 'Import: ' + detail };
           progress.failed++;
-          progress.detail = errorMessage(error);
+          progress.detail = detail;
         }
       }
       if (

@@ -1,9 +1,10 @@
 import type { Filter } from 'nostr-tools/filter';
 import { verifyEvent } from 'nostr-pubsub/verify';
 import type { Event } from 'nostr-tools/pure';
-import type { Archive, Entry, RelayKindFilter } from './types.ts';
+import { errorMessage, type Archive, type Entry, type RelayKindFilter } from './types.ts';
 import {
   HistoryCursor,
+  normalizeRelayUrlKey,
   relaySource,
   SOURCE_PRIORITY_RELAY,
   RateLimitAwarePool,
@@ -37,6 +38,16 @@ export interface ImportResult {
 }
 
 export const pool = new RateLimitAwarePool();
+// RelayConnection names the relay URL in transport errors; strip it where the relay is already named.
+export function relayErrorMessage(url: string, error: unknown) {
+  const message = errorMessage(error);
+  try {
+    const redundant = ` to ${normalizeRelayUrlKey(url)} `;
+    return message.includes(redundant) ? message.replace(redundant, ' ') : message;
+  } catch {
+    return message;
+  }
+}
 export function publish(relay: string, event: Event) {
   if (!verifyEvent(event)) throw Error('Could not verify who created this item.');
   return new SimplePoolNostrRelayTransport({
@@ -52,22 +63,20 @@ export async function readPage(url: string, filter: Filter, connection = pool) {
   const relay = await connection.ensureRelay(url, { connectionTimeout: 7000 });
   return new Promise<RelayPage>((resolve, reject) => {
     const id = crypto.randomUUID();
-    const limit = connection.watchRateLimit(url, 'CLOSED', id);
     let subscription: ReturnType<typeof relay.subscribe> | undefined,
       finished = false;
     const events = new Map<string, Event>();
-    const finish = (complete: boolean, reason?: string) => {
+    const finish = (complete: boolean, reason?: string, throttle?: RelayRateLimitError) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      if (subscription && relay.openSubs.has(id)) subscription.close();
-      resolve({ events: [...events.values()], complete, reason, throttle: limit(reason) });
+      if (subscription && relay.hasSubscription(id)) subscription.close();
+      resolve({ events: [...events.values()], complete, reason, throttle: throttle ?? null });
     };
     const timer = setTimeout(() => finish(false, 'Relay timed out before EOSE.'), 10000);
     try {
       subscription = relay.subscribe([filter], {
         id,
-        eoseTimeout: 30000,
         onevent(event) {
           if (
             isOwnEvent(event, filter.authors?.[0] ?? '') &&
@@ -81,11 +90,10 @@ export async function readPage(url: string, filter: Filter, connection = pool) {
             finish(false, 'Relay exceeded the requested page size.');
         },
         oneose: () => finish(true),
-        onclose: (reason) => finish(false, reason || 'Relay closed before EOSE.'),
+        onclose: (reason, rateLimit) => finish(false, reason || 'Relay closed before EOSE.', rateLimit),
       });
     } catch (e) {
       clearTimeout(timer);
-      limit();
       reject(e);
     }
   });
