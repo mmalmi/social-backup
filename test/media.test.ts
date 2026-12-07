@@ -50,7 +50,7 @@ test('a draft keeps an uploader’s URL verbatim and checks only the headers of 
         assert.equal(init.referrerPolicy, 'no-referrer');
         assert.equal(init.redirect, 'error');
         checks++;
-        return new Response(null, { headers: { 'content-length': String(checks === 1 ? 12 : body.length) } });
+        return new Response(null, { headers: { 'content-length': String(checks === 1 ? 0 : body.length) } });
       },
     });
     await queueBlossom(db, [digest], [server, mirror], { forPost: true });
@@ -326,11 +326,25 @@ test('a failed original falls back to Blossom, survives reopen and restores a mu
   for (const descriptor of [
     { url: server + '/' + wrongHash + '.png', sha256: digest, size: body.length },
     { url: server + '/' + digest + '.png', sha256: wrongHash, size: body.length },
-    { url: server + '/' + digest + '.png', sha256: digest, size: body.length + 1 },
+    { url: server + '/not-a-hash.png', sha256: digest, size: body.length },
+    { url: server + '/' + digest + '.png', sha256: digest, size: 0 },
+    { url: server + '/' + digest + '.png', sha256: digest, size: -1 },
+    { url: server + '/' + digest + '.png', sha256: digest, size: 'bad' },
   ]) {
     await assert.rejects(putBlossom(server, digest, body, 'image/png', auth, async () => Response.json(descriptor)),
       /mismatched file/);
   }
+  const processedHash = 'a'.repeat(64);
+  assert.equal(
+    await putBlossom(server, digest, body, 'video/mp4', auth, async () =>
+      Response.json({ url: server + '/' + digest + '.mp4', sha256: digest, size: body.length + 11 })),
+    server + '/' + digest + '.mp4',
+  );
+  assert.equal(
+    await putBlossom(server, digest, body, 'video/mp4', auth, async () =>
+      Response.json({ url: server + '/' + processedHash + '.mp4', sha256: processedHash.toUpperCase(), size: 12345 })),
+    server + '/' + processedHash + '.mp4',
+  );
   const uploaded = await putBlossom(server, digest, body, 'image/png', await authorize(digest,server), async (url, init) => {
     assert.equal(url, server + '/upload');
     assert.deepEqual(init?.body, body);
@@ -553,5 +567,83 @@ test('a checked link counts as a remote copy only on its Blossom server, and a v
     assert.deepEqual((await db.get('mediaFiles', digest))?.copyUrls, { [server]: url });
     await queueBlossom(db, [digest], [server, other]);
     assert.deepEqual(await db.getAllKeys('blossomOutbox'), [[digest, other]]);
+  } finally { db.close(); }
+});
+
+test('Blossom sync and posts accept server-processed uploads whose hash or size differs from the local file', async () => {
+  const db = await openArchive(crypto.randomUUID());
+  const clip = new Uint8Array(await readFile('test/fixtures/clip.mp4'));
+  const clipHash = hex(await sha256(clip));
+  const transcoded = 'b'.repeat(64);
+  const video = 'https://video.twimg.com/ext_tw_video/500/movie.mp4';
+  const post = { author: 'alice', id: '500', time: 1234, visibility: 'public' as const, text: video, videos: [video] };
+  const primary = 'https://blossom.band', mirror = 'https://mirror.example', cdn = 'https://cdn.example';
+  const primaryUrl = 'https://npub1example.blossom.band/' + transcoded + '.mp4';
+  const mirrorUrl = mirror + '/' + clipHash + '.mp4';
+  const cdnBare = cdn + '/' + transcoded;
+  const cdnUrl = cdnBare + '.mp4';
+  const settings = { pubkey, handle: 'alice', capture: true, relaySync: false, relays: [] };
+  const signal = new AbortController().signal;
+  try {
+    await stagePosts(db, [post]);
+    await backupMedia(db, { fetcher: async () => new Response(clip, { headers: { 'content-type': 'video/mp4' } }) });
+    await queueBlossom(db, [clipHash], [primary, mirror, cdn], { forPost: true, capturedVideo: true });
+    let uploads = 0;
+    const heads: string[] = [];
+    await deliverBlossom(db, [primary, mirror, cdn], {
+      settings, signal, authorize: async () => event('upload'),
+      fetcher: async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'HEAD') {
+          heads.push(url);
+          assert.equal(url, cdnUrl);
+          return new Response(null, { headers: { 'content-length': '900', 'content-type': 'video/mp4' } });
+        }
+        uploads++;
+        if (url === primary + '/upload') return Response.json({ url: primaryUrl, sha256: transcoded, size: 900 });
+        if (url === mirror + '/upload') return Response.json({ url: mirrorUrl, sha256: clipHash, size: clip.length + 11 });
+        assert.equal(url, cdn + '/upload');
+        return Response.json({ url: cdnBare, sha256: transcoded, size: 900 });
+      },
+    });
+    assert.equal(uploads, 3);
+    assert.deepEqual(heads, [cdnUrl]);
+    assert.equal(await db.count('blossomOutbox'), 0);
+
+    const entry = await readyCaptureEntry(db, post, [primary, mirror, cdn], key, new Map(), pubkey);
+    assert.equal(entry?.event.content, primaryUrl);
+    assert.deepEqual(entry?.event.tags.filter(tag => tag[0] === 'imeta'), [
+      ['imeta', 'url ' + primaryUrl, 'x ' + transcoded, 'm video/mp4', 'fallback ' + cdnUrl],
+    ]);
+
+    // A later sync check verifies the saved transformed receipt and different-sized copy via HEAD without re-uploading.
+    await queueBlossom(db, [clipHash], [primary, mirror], { check: true, capturedVideo: true });
+    const rechecks: string[] = [];
+    await deliverBlossom(db, [primary, mirror], {
+      settings, signal, authorize: async () => { throw Error('Unexpected re-upload'); },
+      fetcher: async (input, init) => {
+        assert.equal(init?.method, 'HEAD');
+        const url = String(input);
+        rechecks.push(url);
+        return new Response(null, {
+          headers: { 'content-length': String(url === primaryUrl ? 900 : clip.length + 11), 'content-type': 'video/mp4' },
+        });
+      },
+    });
+    assert.deepEqual(rechecks.sort(), [mirrorUrl, primaryUrl].sort());
+    assert.equal(await db.count('blossomOutbox'), 0);
+
+    // Check link accepts a different non-empty Content-Length on a configured Blossom server and rejects empty responses.
+    const ref = {
+      eventId: 'check-1', url: mirrorUrl, expected: clipHash, invalidHash: false,
+      poster: false, servers: [], fallbacks: [], status: 'saved' as const, sha256: clipHash,
+    };
+    await db.put('mediaRefs', ref);
+    await checkMediaSource(db, ref, mirrorUrl, [mirror], signal, async () =>
+      new Response(null, { headers: { 'content-type': 'video/mp4', 'content-length': '0' } }));
+    assert.match((await db.get('mediaRefs', ['check-1', mirrorUrl]))?.sourceCheck?.result ?? '', /empty or invalid/);
+    await checkMediaSource(db, ref, mirrorUrl, [mirror], signal, async () =>
+      new Response(null, { headers: { 'content-type': 'video/mp4', 'content-length': String(clip.length + 11) } }));
+    assert.equal((await db.get('mediaRefs', ['check-1', mirrorUrl]))?.sourceCheck?.server, mirror);
   } finally { db.close(); }
 });

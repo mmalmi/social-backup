@@ -85,14 +85,17 @@ export async function checkMediaSource(db: Archive, ref: MediaReference, url: st
         result === 'Source reachable' && response?.status === 200) {
       const files = tx.objectStore('mediaFiles'), file = await files.get(hash);
       const length = response.headers.get('Content-Length');
-      if (!file || length === null || Number(length) === file.size) {
+      const validLength =
+        length === null ||
+        (/^\d+$/.test(length) && Number.isSafeInteger(Number(length)) && (file?.size ? Number(length) > 0 : Number(length) === 0));
+      if (!file || validLength) {
         server = source.origin;
         result = 'Copy found on ' + source.host;
         if (file) {
           await files.put(withBlossomCopy(file, source.origin, url));
           await tx.objectStore('blossomOutbox').delete([hash, source.origin]);
         }
-      } else result = 'Source size differs from the saved file';
+      } else result = 'Source returned an empty or invalid file';
     }
     await refs.put({ ...current, sourceCheck: { url, at: Date.now(), result, server } });
   }
@@ -407,10 +410,24 @@ export async function putBlossom(
   });
   if (!res.ok) throw new BlossomResponseError('upload', res);
   const descriptor = await res.json();
+  const returnedHash =
+    typeof descriptor?.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(descriptor.sha256)
+      ? descriptor.sha256.toLowerCase()
+      : undefined;
+  const size =
+    typeof descriptor?.size === 'string' && /^\d+$/.test(descriptor.size)
+      ? Number(descriptor.size)
+      : descriptor?.size;
+  const validSize =
+    size === undefined ||
+    (typeof size === 'number' &&
+      Number.isSafeInteger(size) &&
+      (bytes.byteLength ? size > 0 : size === 0));
   if (
-    typeof descriptor?.url !== 'string' || !blossomCopyURL(descriptor.url, server, hash) ||
-    descriptor.sha256 !== hash ||
-    descriptor.size !== bytes.byteLength
+    typeof descriptor?.url !== 'string' ||
+    !returnedHash ||
+    !blossomCopyURL(descriptor.url, server, returnedHash) ||
+    !validSize
   )
     throw Error('The media backup server returned a mismatched file.');
   return new URL(descriptor.url).href;

@@ -82,9 +82,10 @@ export function mediaLocation(value: string, servers: readonly string[]) {
       (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url))))) return url;
 }
 
-export function blossomCopyURL(value: string, server: string, hash: string) {
+export function blossomCopyURL(value: string, server: string, hash?: string) {
   const url = mediaLocation(value, [server]);
-  return !!url && blossomHash(url) === hash;
+  const found = url && blossomHash(url);
+  return !!found && (!hash || found === hash);
 }
 
 // Record signed metadata before looking at bare URLs so a content link cannot

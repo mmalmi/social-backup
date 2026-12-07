@@ -55,16 +55,18 @@ export async function readyCaptureEntry(
     if (!hash) return;
     const file = await db.get('mediaFiles', hash);
     const publicUrls = publicServers.map(server => file?.postUrls?.[server])
-      .filter((url): url is string => !!url && publicCopyURL(url) && blossomHash(new URL(url)) === hash);
+      .filter((url): url is string => !!url && publicCopyURL(url) && !!blossomHash(new URL(url)));
     const [url = video && !publicServers.length ? source : undefined, ...mirrors] = [...new Set(publicUrls)];
     if (!url) return;
     urls.set(source, url);
+    const publishedHash = blossomHash(new URL(url)) ?? hash;
+    const matchingMirrors = mirrors.filter(mirror => blossomHash(new URL(mirror)) === publishedHash);
     const metadata = [
       'imeta',
       'url ' + url,
-      'x ' + hash,
+      'x ' + publishedHash,
       ...(video && file ? ['m ' + file.mime] : []),
-      ...mirrors.map((mirror) => 'fallback ' + mirror),
+      ...matchingMirrors.map((mirror) => 'fallback ' + mirror),
     ];
     const index = event.tags.findIndex(tag => tag[0] === 'imeta' && tag[1] === 'url ' + source);
     if (index >= 0) event.tags[index] = metadata;
