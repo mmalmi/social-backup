@@ -9,7 +9,7 @@ Open the extension’s toolbar button. For a read-only check, choose Sign in and
 
 ## Rebuild the attached source
 
-The candidate was built on macOS arm64 with Node 26.12.1 and pnpm 10.28.2. Use the same versions. Unzip the source into a new directory. With Node installed, run:
+The candidate was built on macOS arm64 with Node 26.13.1 and pnpm 10.28.2. Use the same versions. Unzip the source into a new directory. With Node installed, run:
 
 ```sh
 npm install --global pnpm@10.28.2
