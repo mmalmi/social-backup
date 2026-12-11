@@ -3561,3 +3561,348 @@ test('locking or logging out cancels signup image transfers and leaves the origi
     }
   }
 });
+
+test('fresh own Nostr posts on relays prevent duplicate X, Facebook and Instagram captures without waiting for daily sync', async (t) => {
+  const secret = generateSecretKey(),
+    owner = getPublicKey(secret);
+  const healthyURL = 'wss://fresh-crosspost.example/',
+    hangingURL = 'wss://slow-crosspost.example/';
+  const healthy = fixtureRelay(healthyURL),
+    hanging = fixtureRelay(hangingURL);
+  const gate = Promise.withResolvers<void>();
+  // Choose a realistic "now" 5 minutes after UTC midnight so a Nostr note 10 minutes earlier sits on the previous UTC day.
+  const nowSec = Math.floor(Date.parse('2026-12-10T00:05:00Z') / 1000);
+  let clock = nowSec * 1000;
+  t.mock.method(Date, 'now', () => clock);
+
+  const hash = 'b'.repeat(64);
+  const blossomURL = `https://blossom.band/${hash}.jpg`;
+  const xImage = 'https://pbs.twimg.com/media/FreshPhoto?format=jpg&name=large';
+  const igOrigin = 'https://www.instagram.com';
+  const igURL = igOrigin + '/p/FreshIg900/';
+  const fbURL = 'https://www.facebook.com/alice/posts/900';
+
+  const photoNote = finalizeEvent(
+    {
+      kind: 1,
+      created_at: nowSec - 600,
+      tags: [['imeta', 'url ' + blossomURL, 'x ' + hash]],
+      content: `Evening light over the harbor tonight!\n\n${blossomURL}`,
+    },
+    secret,
+  );
+  const textNote = finalizeEvent(
+    {
+      kind: 1,
+      created_at: nowSec - 1800,
+      tags: [],
+      content: 'We shipped the new archive update for everyone to try out today.',
+    },
+    secret,
+  );
+  const otherDeviceBackup = finalizeEvent(
+    {
+      kind: 1,
+      created_at: nowSec - 3600,
+      tags: [
+        ['r', 'https://x.com/alice/status/901'],
+        ['i', 'https://x.com/alice/status/901'],
+        ['k', 'web'],
+      ],
+      content: 'Unique tweet already backed up on another device',
+    },
+    secret,
+  );
+
+  let xMediaFetches = 0,
+    blossomUploads = 0;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === 'https://x.com/alice/status/900') {
+      const response = new Response(
+        publicTweetHTML('alice', '900', 'Evening light over the harbor tonight', nowSec, [
+          {
+            type: 'photo',
+            expanded_url: 'https://x.com/alice/status/900/photo/1',
+            media_url_https: xImage,
+          },
+        ]),
+        { headers: { 'content-type': 'text/html' } },
+      );
+      Object.defineProperty(response, 'url', { value: url });
+      return response;
+    }
+    if (url === 'https://x.com/alice/status/901') {
+      return publicTweet(url, 'Unique tweet already backed up on another device', nowSec - 3600);
+    }
+    if (url.startsWith('https://www.facebook.com/plugins/post.php?')) {
+      const response = new Response(
+        '<div data-testid="newsFeedStream"><div role="feed"><a href="/alice"><img aria-label="Alice"></a>' +
+          '<a href="/alice/posts/900"><abbr data-utime="' +
+          (nowSec - 120) +
+          '"></abbr></a><div data-testid="post_message">We shipped the new archive release for everyone to try out today!</div></div></div>',
+        { headers: { 'content-type': 'text/html' } },
+      );
+      Object.defineProperty(response, 'url', { value: url });
+      return response;
+    }
+    if (url === igURL) {
+      const response = new Response(
+        '<link rel="canonical" href="' +
+          igURL +
+          '"><meta property="og:url" content="' +
+          igURL +
+          '"><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-10T00:02:00Z">',
+        { headers: { 'content-type': 'text/html' } },
+      );
+      Object.defineProperty(response, 'url', { value: url });
+      return response;
+    }
+    if (url === igURL + 'embed/captioned/') {
+      const response = new Response(
+        '<div class="Embed" data-permalink="' +
+          igURL +
+          '" data-media-type="GraphImage"><div class="Header"><a class="Username" href="' +
+          igOrigin +
+          '/alice/"></a></div><div class="Caption"><a class="CaptionUsername" href="' +
+          igOrigin +
+          '/alice/">alice</a>Evening light over the harbor tonight</div><div class="Content"><a class="EmbeddedMedia" href="' +
+          igURL +
+          '"><img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/fresh.jpg"></a></div></div>',
+        { headers: { 'content-type': 'text/html' } },
+      );
+      Object.defineProperty(response, 'url', { value: url });
+      return response;
+    }
+    if (url.includes('pbs.twimg.com')) xMediaFetches++;
+    if (init?.method === 'PUT' || url.includes('blossom.band')) blossomUploads++;
+    return new Response('', { status: 404 });
+  });
+
+  await success('login', { key: nsecEncode(secret) });
+  const db = await openArchive('nostr-backup-' + owner);
+  try {
+    // Initial daily sync completes while relays are empty; next daily poll is 24h away.
+    await success('settings', {
+      pubkey: owner,
+      handle: 'alice',
+      capture: true,
+      relaySync: true,
+      relays: [healthyURL, hangingURL].join('\n'),
+      social: {
+        facebook: { handle: 'alice', capture: true },
+        instagram: { handle: 'alice', capture: true },
+      },
+    });
+    await idle();
+    assert.equal(await db.count('events'), 0);
+
+    // One relay hangs on reads while the healthy relay receives brand-new own Nostr notes.
+    hanging.holdRead = gate.promise;
+    clock += 60_000;
+    for (const event of [photoNote, textNote, otherDeviceBackup]) {
+      healthy.stored.set(event.id, event);
+    }
+
+    const fbSender = {
+      ...x,
+      url: 'https://www.facebook.com/alice',
+      tab: { id: 41, url: 'https://www.facebook.com/alice' },
+    };
+    const igSender = {
+      ...x,
+      url: igOrigin + '/alice/',
+      tab: { id: 42, url: igOrigin + '/alice/' },
+    };
+
+    await success(
+      'capture',
+      {
+        posts: [
+          {
+            id: '900',
+            author: 'alice',
+            time: nowSec,
+            text: `Evening light over the harbor tonight\n\n${xImage}`,
+          },
+          {
+            id: '901',
+            author: 'alice',
+            time: nowSec - 3600,
+            text: 'Unique tweet already backed up on another device',
+          },
+        ],
+      },
+      x,
+    );
+    await success(
+      'capture',
+      {
+        posts: [
+          {
+            source: 'facebook',
+            id: '900',
+            author: 'alice',
+            url: fbURL,
+            time: nowSec - 120,
+            visibility: 'public',
+            text: 'We shipped the new archive release for everyone to try out today!',
+          },
+        ],
+      },
+      fbSender,
+    );
+    await success(
+      'capture',
+      {
+        posts: [
+          {
+            source: 'instagram',
+            id: 'FreshIg900',
+            author: 'alice',
+            url: igURL,
+            time: nowSec - 180,
+            visibility: 'public',
+            text: 'Evening light over the harbor tonight',
+            media: ['https://scontent.cdninstagram.com/v/fresh.jpg'],
+          },
+        ],
+      },
+      igSender,
+    );
+    gate.resolve();
+    await idle();
+
+    // Zero duplicate events published, and the matched photo tweet skipped X image / Blossom transfers.
+    assert.equal(healthy.sent.length, 0);
+    assert.equal(hanging.sent.length, 0);
+    assert.equal(xMediaFetches, 0);
+    assert.equal(blossomUploads, 0);
+    assert.equal(await db.count('outbox'), 0);
+    assert.equal(await db.count('drafts'), 0);
+    // All three fresh own Nostr posts were archived locally too.
+    assert.equal(await db.count('events'), 3);
+    assert.equal(await db.get('sources', 'x:900'), photoNote.id);
+    assert.equal(await db.get('sources', 'x:901'), otherDeviceBackup.id);
+    assert.equal(await db.get('sources', 'facebook:900'), textNote.id);
+    assert.equal(await db.get('sources', 'instagram:FreshIg900'), photoNote.id);
+
+    const status = await success('status');
+    assert.deepEqual(status.x, { captured: 2, signed: 0, matched: 2, drafts: 0 });
+    assert.deepEqual(status.social, {
+      instagram: { saved: 1, signed: 0, matched: 1 },
+      facebook: { saved: 1, signed: 0, matched: 1 },
+    });
+
+    // Clicking the saved flower opens the original Nostr note on Iris.
+    tabURLs.length = 0;
+    assert.equal(await success('openSaved', { id: '900' }, x), true);
+    assert.equal(await success('openSaved', { id: '900' }, fbSender), true);
+    assert.deepEqual(tabURLs, [
+      'https://social.iris.to/' + noteEncode(photoNote.id),
+      'https://social.iris.to/' + noteEncode(textNote.id),
+    ]);
+
+    // Sources UI shows matched counts for social platforms.
+    const page = await archivePage(t);
+    await until(
+      () =>
+        pageElements(page)('facebookCount').textContent.includes('1 already on Nostr') &&
+        pageElements(page)('instagramCount').textContent.includes('1 already on Nostr'),
+    );
+
+    // Turning a matched Facebook post private must NOT hold the user's native Nostr note.
+    await success(
+      'capture',
+      {
+        posts: [
+          {
+            source: 'facebook',
+            id: '900',
+            author: 'alice',
+            url: fbURL,
+            time: nowSec - 120,
+            visibility: 'private',
+            text: 'We shipped the new archive release for everyone to try out today!',
+          },
+        ],
+      },
+      fbSender,
+    );
+    assert.equal(await db.count('heldEvents'), 0);
+    assert.equal((await db.get('localCaptures', 'facebook:900'))?.visibility, 'private');
+  } finally {
+    gate.resolve();
+    await idle();
+    db.close();
+    await success('logout', { pubkey: owner });
+  }
+});
+
+test('pre-sign relay crosspost check works with relaySync off and saves only matched own events locally', async (t) => {
+  const secret = generateSecretKey(),
+    owner = getPublicKey(secret);
+  const url = 'wss://nosync-crosspost.example/';
+  const relay = fixtureRelay(url);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const matchedNote = finalizeEvent(
+    {
+      kind: 1,
+      created_at: nowSec - 300,
+      tags: [],
+      content: 'Testing pre-sign relay deduplication with daily relay sync turned off!',
+    },
+    secret,
+  );
+  const unrelatedNote = finalizeEvent(
+    {
+      kind: 1,
+      created_at: nowSec - 100,
+      tags: [],
+      content: 'Completely unrelated Nostr note that should not be bulk-imported when relaySync is off.',
+    },
+    secret,
+  );
+  relay.stored.set(matchedNote.id, matchedNote);
+  relay.stored.set(unrelatedNote.id, unrelatedNote);
+  t.mock.method(globalThis, 'fetch', (input: RequestInfo | URL) =>
+    publicTweet(input, 'Testing pre-sign relay deduplication with daily relay sync turned off', nowSec),
+  );
+
+  await success('login', { key: nsecEncode(secret) });
+  const db = await openArchive('nostr-backup-' + owner);
+  try {
+    await success('settings', {
+      pubkey: owner,
+      handle: 'alice',
+      capture: true,
+      relaySync: false,
+      relays: url,
+    });
+    await idle();
+    await success(
+      'capture',
+      {
+        posts: [
+          {
+            id: '910',
+            author: 'alice',
+            time: nowSec,
+            text: 'Testing pre-sign relay deduplication with daily relay sync turned off',
+          },
+        ],
+      },
+      x,
+    );
+    await idle();
+    assert.equal(relay.sent.length, 0);
+    assert.equal(await db.get('sources', 'x:910'), matchedNote.id);
+    assert.ok(await db.get('events', matchedNote.id));
+    assert.equal(await db.get('events', unrelatedNote.id), undefined);
+    assert.equal(await db.count('outbox'), 0);
+  } finally {
+    await idle();
+    db.close();
+    await success('logout', { pubkey: owner });
+  }
+});

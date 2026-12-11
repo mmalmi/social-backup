@@ -51,20 +51,19 @@ import { ownOriginal, quoteTargets, replyTarget, resolveQuotes, targetKey } from
 import { readQuoteOriginal, verifySocialCapture } from './quote-originals.ts';
 import { readPublicXOriginal, readPublicXProfile } from './x-audience.ts';
 import { shareableMediaHashes } from './legacy-x.ts';
-import { identity, hex, unhex, handlePattern, isOwnEvent, parseRelayKinds, relayKindScope, relayList, xTemplate } from './model.ts';
+import { identity, hex, unhex, handlePattern, isOwnEvent, matchesRelayKind, parseRelayKinds, relayKindScope, relayList, xTemplate } from './model.ts';
 import { deliverBlossom, queueBlossom } from './blossom-sync.ts';
 import { xImageURLs, readyCaptureEntry, cacheXImage } from './capture-media.ts';
 import { activeVideoRefs } from './capture-videos.ts';
-import { findCrossposts } from './x-matches.ts';
+import { captureKey, CROSSPOST_WINDOW_SECONDS, crosspostWindows, findCrossposts, type CrosspostCandidate } from './x-matches.ts';
 import { followingHandle, profileHandle, xPermalink } from './x.ts';
 import { readProfile } from './profile.ts';
 import { isHistoryKind, readEventHistory } from './event-history.ts';
 import { observedIndexVersions, ownHistoryEvents } from './history-index.ts';
 import { editProfileDraft, recoverFollowDraft, validatePublicProfile, readableFields } from './profile-edit.ts';
 import { compareRawProfileEvents, readProfileFields } from '@iris/profile-events';
-import { readPage } from './relays.ts';
+import { importWithNegentropy, pool, publish, readOwnNotes, readPage, relayErrorMessage, syncHistory } from './relays.ts';
 import { knownFollowers } from './graph-followers.ts';
-import { importWithNegentropy, pool, publish, relayErrorMessage, syncHistory } from './relays.ts';
 import {
   defaults,
   settings,
@@ -127,34 +126,191 @@ function write<T>(fn: () => T | Promise<T>, urgent = false): Promise<T> {
   if (changing) return Promise.reject(Error('The active profile is changing. Try again.'));
   return writes.write(fn, urgent);
 }
-async function signDrafts(db: Archive) {
-  const conf = await settings(),
-    key = await sessionKey();
-  if (!key || getPublicKey(unhex(key)) !== conf.pubkey) return;
-  const archive = new ArchiveEventBus(db, conf.pubkey, publicationTargets(conf));
-  const secret = unhex(key);
-  let published = false;
-  let pending = (await db.getAll('drafts')).filter((post) => {
+const checkedOwnNoteWindows = new Map<string, { atMs: number; checkedAtSec: number }>();
+let freshJob: Promise<void> | undefined;
+function pendingDrafts(drafts: CrosspostCandidate[], conf: Settings) {
+  return drafts.filter((post) => {
     const account = 'source' in post ? conf.social?.[post.source] : conf;
     return post.visibility === 'public' && account?.capture && account.handle === post.author;
   });
+}
+function eligibleTextCrossposts(posts: CrosspostCandidate[], conf: Settings) {
+  // Replies to your own posts can be crossposts too, such as a thread also posted on Nostr.
+  return new Set(
+    posts
+      .filter((post) => {
+        if (quoteTargets(post, conf).length) return false;
+        return 'source' in post || !post.replyTo || !!replyTarget(post, conf);
+      })
+      .map(captureKey),
+  );
+}
+async function refreshOwnCrosspostNotes(db: Archive, conf: Settings, posts: CrosspostCandidate[]) {
+  if (changing || conf.skipCrossposts === false || !conf.relays.length || !posts.length)
+    return [] as { event: NostrEvent; relay: string }[];
+  const textEligible = eligibleTextCrossposts(posts, conf);
+  const localMatches = await findCrossposts(db, conf.pubkey, posts, { textEligible });
+  const unmatched = posts.filter((post) => !localMatches.has(captureKey(post)));
+  if (!unmatched.length) return [];
+  const nowMs = Date.now(),
+    nowSec = Math.floor(nowMs / 1000);
+  const activeRelays: string[] = [];
+  for (const url of conf.relays) {
+    if (((await readCooldown(db, url)) ?? 0) <= nowMs) activeRelays.push(url);
+  }
+  if (!activeRelays.length) return [];
+  const scope = relayKindScope(conf.relayKinds);
+  const kindsCovered =
+    matchesRelayKind(1, conf.relayKinds) && matchesRelayKind(1111, conf.relayKinds);
+  let coveredThrough = 0;
+  if (kindsCovered) {
+    let minThrough = Infinity;
+    for (const url of conf.relays) {
+      const cursor = await db.get('cursors', [conf.pubkey, url]);
+      if (cursor?.scope === scope && !cursor.next && cursor.through) {
+        minThrough = Math.min(minThrough, cursor.through);
+      } else {
+        minThrough = 0;
+        break;
+      }
+    }
+    coveredThrough = Number.isFinite(minThrough) ? minThrough : 0;
+  }
+  const checkKey = conf.pubkey + '\0' + activeRelays.join('\0');
+  const windowCacheKey = (window: { since: number; until?: number; recent: boolean }) =>
+    window.recent ? checkKey + '\0recent' : `${checkKey}\0${window.since}:${window.until}`;
+  const newestRecentTime = unmatched
+    .filter((post) => post.time >= nowSec - CROSSPOST_WINDOW_SECONDS)
+    .reduce((max, post) => Math.max(max, post.time), 0);
+  const windows = crosspostWindows(
+    unmatched.map((post) => post.time),
+    nowSec,
+  );
+  const needed = windows.filter((window) => {
+    if (!window.recent && window.until !== undefined && coveredThrough >= window.until) return false;
+    const cached = checkedOwnNoteWindows.get(windowCacheKey(window));
+    if (!cached || nowMs < cached.atMs) return true;
+    if (window.recent) {
+      return nowMs - cached.atMs >= 2_000 || newestRecentTime > cached.checkedAtSec;
+    }
+    return nowMs - cached.atMs >= 60_000;
+  });
+  if (!needed.length) return [];
+  // Prioritize recent windows if a single capture batch spans many historical eras.
+  needed.sort((a, b) => Number(b.recent) - Number(a.recent) || b.since - a.since);
+  const queryWindows = needed.slice(0, 6);
+  const result = await readOwnNotes({
+    urls: activeRelays,
+    pubkey: conf.pubkey,
+    windows: queryWindows,
+  });
+  for (const [url, until] of result.throttled) {
+    await db.put('meta', until, ['retryAfter', url]);
+    await api.alarms.create('relay-retry:' + url, { when: until });
+  }
+  if (result.completed) {
+    const doneMs = Date.now(),
+      checkedAtSec = Math.floor(doneMs / 1000);
+    for (const window of queryWindows) {
+      const key = windowCacheKey(window);
+      checkedOwnNoteWindows.delete(key);
+      checkedOwnNoteWindows.set(key, { atMs: doneMs, checkedAtSec });
+    }
+    while (checkedOwnNoteWindows.size > 64) {
+      checkedOwnNoteWindows.delete(checkedOwnNoteWindows.keys().next().value!);
+    }
+  }
+  return result.events;
+}
+async function prepareAndSignDrafts(db: Archive) {
+  if (changing) return false;
+  const conf = await settings(),
+    key = await sessionKey();
+  if (!conf.pubkey || !key || getPublicKey(unhex(key)) !== conf.pubkey) return false;
+  const pending = pendingDrafts(await db.getAll('drafts'), conf);
+  if (!pending.length) return false;
+  const fetched = await refreshOwnCrosspostNotes(db, conf, pending);
+  if (changing) return false;
+  return !!(await write(() => signDrafts(db, fetched)));
+}
+async function signDrafts(
+  db: Archive,
+  fetched: { event: NostrEvent; relay: string }[] = [],
+) {
+  const conf = await settings(),
+    key = await sessionKey();
+  if (changing || !key || getPublicKey(unhex(key)) !== conf.pubkey) return;
+  const extraById = new Map<string, { event: NostrEvent; relay: string }>();
+  for (const item of fetched) {
+    if (isOwnEvent(item.event, conf.pubkey) && !extraById.has(item.event.id)) {
+      extraById.set(item.event.id, item);
+    }
+  }
+  if (extraById.size && conf.relaySync) {
+    const byRelay = new Map<string, NostrEvent[]>();
+    for (const { event, relay } of extraById.values()) {
+      if (!matchesRelayKind(event.kind, conf.relayKinds) || (await db.getKey('events', event.id))) continue;
+      const list = byRelay.get(relay) ?? [];
+      list.push(event);
+      byRelay.set(relay, list);
+    }
+    const importer = new ArchiveEventBus(db, conf.pubkey, []);
+    for (const [relay, events] of byRelay) {
+      await importer.publishBatch(
+        events.map((event) => ({ event })),
+        relaySource(relay),
+      );
+    }
+  }
+  const extraEvents = [...extraById.values()].map((item) => item.event);
+  const archive = new ArchiveEventBus(db, conf.pubkey, publicationTargets(conf));
+  const secret = unhex(key);
+  let published = false;
+  let pending = pendingDrafts(await db.getAll('drafts'), conf);
+  const platform = (post: CrosspostCandidate) => ('source' in post ? post.source : 'x');
+  const order = (post: CrosspostCandidate) =>
+    !('source' in post) ? 0 : post.source === 'facebook' ? 1 : 2;
+  pending.sort((a, b) => order(a) - order(b));
   // Commit each ready layer before resolving quotes in the next. Unrelated
   // drafts can finish even if a quoted original needs media or a later retry.
   while (pending.length && !changing) {
     const waiting: typeof pending = [];
     let committed = 0;
-    for (let i = 0; i < pending.length; i += 50) {
-      const batch = pending.slice(i, i + 50);
-      // Replies to your own posts can be crossposts too, such as a thread also posted on Nostr.
-      const plainX = batch.filter(
-        (post) => !('source' in post) && (!post.replyTo || replyTarget(post, conf)) && !quoteTargets(post, conf).length,
-      );
+    for (let i = 0; i < pending.length; ) {
+      const site = platform(pending[i]);
+      let end = i + 1;
+      while (end < pending.length && end - i < 50 && platform(pending[end]) === site) end++;
+      const batch = pending.slice(i, end);
+      i = end;
       const matches =
-        conf.skipCrossposts === false || !plainX.length
+        conf.skipCrossposts === false
           ? new Map<string, string>()
-          : await findCrossposts(db, conf.pubkey, plainX);
+          : await findCrossposts(db, conf.pubkey, batch, {
+              textEligible: eligibleTextCrossposts(batch, conf),
+              extraEvents,
+            });
       const entries = [];
       for (const post of batch) {
+        const key = captureKey(post);
+        const match = matches.get(key);
+        if (match) {
+          if (!(await db.getKey('events', match))) {
+            const found = extraById.get(match);
+            if (found) {
+              await new ArchiveEventBus(db, conf.pubkey, []).publishBatch(
+                [{ event: found.event }],
+                relaySource(found.relay),
+              );
+            }
+          }
+          const tx = db.transaction(['sources', 'drafts', 'xMatches'], 'readwrite');
+          tx.objectStore('sources').put(match, key);
+          tx.objectStore('xMatches').put(post, key);
+          tx.objectStore('drafts').delete(key);
+          await tx.done;
+          committed++;
+          continue;
+        }
         const references = quoteTargets(post, conf);
         const links = await resolveQuotes(db, references, conf);
         if (!links) {
@@ -163,17 +319,6 @@ async function signDrafts(db: Archive) {
         }
         let parent;
         if (!('source' in post)) {
-          const match = matches.get(post.id);
-          if (match) {
-            const tx = db.transaction(['sources', 'drafts', 'xMatches'], 'readwrite'),
-              source = 'x:' + post.id;
-            tx.objectStore('sources').put(match, source);
-            tx.objectStore('xMatches').put(post, source);
-            tx.objectStore('drafts').delete(source);
-            await tx.done;
-            committed++;
-            continue;
-          }
           // A reply to your own post waits for that post's signed copy and then replies to it on Nostr.
           const reply = replyTarget(post, conf);
           parent = reply && (await ownOriginal(db, reply, conf.pubkey));
@@ -260,6 +405,7 @@ async function fetchMissingOriginals(signal: AbortSignal) {
       if (!original) continue;
       const post = original;
       if (changing) return;
+      let staged = false;
       await write(async () => {
         const current = await settings(),
           account = q.network === 'x' ? current : current.social?.[q.network];
@@ -285,9 +431,13 @@ async function fetchMissingOriginals(signal: AbortSignal) {
           }
           add(post);
         }
-        await signDrafts(db);
-        void kick();
+        staged = true;
       });
+      if (staged && !signal.aborted) {
+        const signed = await prepareAndSignDrafts(db);
+        void kick();
+        if (signed) kickFresh();
+      }
     }
   } finally {
     db.close();
@@ -375,11 +525,17 @@ async function processMedia(signal: AbortSignal) {
       async onCopy(hash, server, url) {
         if ((!queuedImages.has(hash) && !videoHashes.has(hash)) || !publicMediaURL(server) || !publicMediaURL(url)) return;
         signal.throwIfAborted();
-        if (await write(() => signDrafts(db))) void kick();
+        if (await prepareAndSignDrafts(db)) {
+          void kick();
+          kickFresh();
+        }
       },
     });
     // A source can be unavailable or the user may have selected only local mirrors.
-    if (!changing && !signal.aborted && (queuedImages.size || videos.length) && await write(() => signDrafts(db))) void kick();
+    if (!changing && !signal.aborted && (queuedImages.size || videos.length) && await prepareAndSignDrafts(db)) {
+      void kick();
+      kickFresh();
+    }
   } finally {
     db.close();
   }
@@ -772,7 +928,7 @@ async function run() {
   relayProgress.clear();
   const db = await openArchive(conf.archiveName);
   try {
-    await write(() => signDrafts(db));
+    await prepareAndSignDrafts(db);
     kickQuotes();
     kickMedia();
     const archive = new ArchiveEventBus(db, conf.pubkey);
@@ -947,6 +1103,44 @@ async function run() {
     db.close();
   }
 }
+function kickFresh() {
+  if (changing || !running || freshJob) return;
+  const importing = [...relayProgress.entries()]
+    .filter(([, progress]) => progress.phase === 'importing')
+    .map(([url]) => url);
+  if (!importing.length) return;
+  freshJob = deliverFresh(importing)
+    .catch(() => {})
+    .finally(() => {
+      freshJob = undefined;
+    });
+}
+async function deliverFresh(urls: string[]) {
+  const conf = await settings();
+  if (changing || !conf.pubkey) return;
+  const targets = urls.filter((url) => conf.relays.includes(url));
+  if (!targets.length) return;
+  const db = await openArchive(conf.archiveName);
+  const connections = new RateLimitAwarePool();
+  try {
+    const rows = (await db.getAll('outbox')).filter(
+      (row) => !row.broadcast && targets.includes(row.relay) && canDeliverCapture(row, conf),
+    );
+    if (!rows.length) return;
+    await Promise.allSettled(
+      targets.map(async (url) => {
+        const batch = rows.filter((row) => row.relay === url);
+        if (!batch.length || ((await readCooldown(db, url)) ?? 0) > Date.now()) return;
+        const allowRelay = (current: Settings) =>
+          !changing && current.pubkey === conf.pubkey && current.relays.includes(url);
+        await deliverPending(db, url, batch, settings, conf.pubkey, undefined, undefined, allowRelay, true, connections);
+      }),
+    );
+  } finally {
+    connections.destroy();
+    db.close();
+  }
+}
 function kick(importNow = false): Promise<void> | undefined {
   if (changing) return;
   syncRequested ||= importNow;
@@ -1012,6 +1206,7 @@ async function configure(msg: Message<'settings'>) {
     try { await readXFollows(db, prev.handle); }
     finally { db.close(); }
   }
+  checkedOwnNoteWindows.clear();
   await saveSettings({
     ...prev,
     pubkey,
@@ -1061,10 +1256,11 @@ async function leave(msg: Message<'logout' | 'deleteAccount'>) {
     });
     rerun = false;
     syncRequested = false;
+    checkedOwnNoteWindows.clear();
     relayOwner = '';
     relayProgress.clear();
     pool.destroy();
-    await Promise.allSettled([running, preparing, mediaJob, quoteJob, linkWriter, ...directoryJobs.values()]);
+    await Promise.allSettled([running, freshJob, preparing, mediaJob, quoteJob, linkWriter, ...directoryJobs.values()]);
 
     if (deleting) {
       recovery = undefined;
@@ -1132,7 +1328,8 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
           if (msg.sats && (!latest.walletEnabled || !(await walletIdentity(latest)).unlocked || !await paymentConsent()))
             throw Error('Enable and unlock the wallet before choosing a one-click amount.');
           revokeQuickTips(latest.pubkey);
-          await saveSettings({...latest, quickTipSats:msg.sats || undefined});
+          checkedOwnNoteWindows.clear();
+  await saveSettings({...latest, quickTipSats:msg.sats || undefined});
         });
         return walletIdentity(await settings());
       }
@@ -1144,7 +1341,8 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
           const latest = await settings();
           if (latest.pubkey !== conf.pubkey) throw Error('The active profile changed.');
           if (!msg.enabled) revokeQuickTips(latest.pubkey);
-          await saveSettings({...latest, walletEnabled: msg.enabled, walletAutoReceive: msg.enabled && msg.autoReceive,
+          checkedOwnNoteWindows.clear();
+  await saveSettings({...latest, walletEnabled: msg.enabled, walletAutoReceive: msg.enabled && msg.autoReceive,
             quickTipSats: msg.enabled ? latest.quickTipSats : undefined});
         });
         return walletIdentity(await settings());
@@ -1366,12 +1564,13 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         const cancelTransfers = () => mediaController?.abort();
         if (network === 'x') await stagePosts(db, verified, cancelTransfers);
         else await saveSocialCaptures(db, verified as SocialCapture[], cancelTransfers);
-        await signDrafts(db);
       });
+      const signed = await prepareAndSignDrafts(db);
       if (proof) await updateXLink(db, conf, { handle, proof: proof.id });
       kickQuotes();
       kickMedia();
       void kick();
+      if (signed) kickFresh();
       return;
     }
     if (msg.type === 'tipProfile' || msg.type === 'tipTargets' || msg.type === 'tipInvoice' || msg.type === 'tipRate' || msg.type === 'tipPost' || msg.type === 'tipMarks' || msg.type === 'openTipWallet' || msg.type === 'nostrLink') {
@@ -1589,14 +1788,22 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         const local = stats.objectStore('localCaptures');
         const prefix = (name: string) => IDBKeyRange.bound(name + ':', name + ';', false, true);
         const [instagram, facebook, localX, held] = await Promise.all([
-          Promise.all([local.count(prefix('instagram')), stats.objectStore('sources').count(prefix('instagram'))]),
-          Promise.all([local.count(prefix('facebook')), stats.objectStore('sources').count(prefix('facebook'))]),
+          Promise.all([
+            local.count(prefix('instagram')),
+            stats.objectStore('sources').count(prefix('instagram')),
+            stats.objectStore('xMatches').count(prefix('instagram')),
+          ]),
+          Promise.all([
+            local.count(prefix('facebook')),
+            stats.objectStore('sources').count(prefix('facebook')),
+            stats.objectStore('xMatches').count(prefix('facebook')),
+          ]),
           local.count(prefix('x')), stats.objectStore('heldEvents').getAll(),
         ]);
         const [draftPosts, mapped, matched] = await Promise.all([
           stats.objectStore('drafts').getAll(),
-          stats.objectStore('sources').count(IDBKeyRange.bound('x:', 'x;', false, true)),
-          stats.objectStore('xMatches').count(),
+          stats.objectStore('sources').count(prefix('x')),
+          stats.objectStore('xMatches').count(prefix('x')),
         ]);
         const drafts = draftPosts.length;
         const xDrafts = draftPosts.filter(post => !('source' in post));
@@ -1642,13 +1849,18 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
             };
           }),
         );
+        const socialStats = ([saved, totalMapped, totalMatched]: [number, number, number]) => ({
+          saved,
+          signed: totalMapped - totalMatched,
+          ...(totalMatched ? { matched: totalMatched } : {}),
+        });
         return {
           conf,
           profile: await readProfile(db, conf.pubkey),
           unlocked: !!(await sessionKey()),
           events: await db.count('events'),
           drafts,
-          social: { instagram: { saved: instagram[0], signed: instagram[1] }, facebook: { saved: facebook[0], signed: facebook[1] } },
+          social: { instagram: socialStats(instagram), facebook: socialStats(facebook) },
           localX: localX + held.filter(source => source.startsWith('x:')).length,
           x: { captured: mapped + xDrafts.length + localX, signed: mapped - matched, matched, drafts: xDrafts.length - mediaPosts.length,
             ...(mediaPosts.length ? {media: mediaPosts.length, mediaError} : {}) },
@@ -1718,6 +1930,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         return;
       case 'sync':
         if (!conf.relays.length) throw Error('Select a relay first.');
+        checkedOwnNoteWindows.clear();
         void kick(true);
         return;
       case 'unlinkX':
@@ -1852,6 +2065,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       case 'rescan':
         if (running) throw Error('Wait for the current sync to finish.');
         if (!conf.relays.length) throw Error('Select a relay first.');
+        checkedOwnNoteWindows.clear();
         await db.clear('cursors');
         void kick(true);
         return;

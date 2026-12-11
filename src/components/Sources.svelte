@@ -178,6 +178,10 @@
   ><input type="checkbox" id="markSaved" bind:checked={markSaved} onchange={toggle} /> Show a flower on my posts once
   they're backed up</label
 >
+<label class="check"
+  ><input type="checkbox" id="skipCrossposts" bind:checked={skipCrossposts} onchange={toggle} disabled={locked} /> Skip
+  posts already on Nostr</label
+>
 
 <section class="source" aria-labelledby="xTitle">
   <h3 id="xTitle">X</h3>
@@ -185,10 +189,6 @@
   <label class="check"
     ><input type="checkbox" id="capture" bind:checked={capture.x} onchange={toggle} disabled={locked} /> Back up my X posts
     as I browse</label
-  >
-  <label class="check"
-    ><input type="checkbox" id="skipCrossposts" bind:checked={skipCrossposts} onchange={toggle} disabled={locked} /> Skip
-    posts already on Nostr</label
   >
   <XStats x={view?.x} localX={view?.localX} />
   <XOnNostr {view} />
@@ -210,7 +210,13 @@
     >
     <p id={network.id + 'Count'} class="sourceCount">
       {counts?.saved
-        ? count(counts.saved) + ' backed up · ' + count(counts.signed) + ' prepared for sharing'
+        ? [
+            count(counts.saved) + ' backed up',
+            count(counts.signed) + ' prepared for sharing',
+            counts.matched ? count(counts.matched) + ' already on Nostr' : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
         : 'No posts backed up yet'}
     </p>
   </section>

@@ -231,7 +231,7 @@ export interface Status {
   running: boolean;
   relays: RelayStatus[];
   x: { media?: number; mediaError?: string; captured: number; signed: number; matched: number; drafts: number };
-  social?: Record<SocialNetwork, { saved: number; signed: number }>;
+  social?: Record<SocialNetwork, { saved: number; signed: number; matched?: number }>;
   localX?: number;
   indexHash?: string;
   pointer?: IndexPointer;

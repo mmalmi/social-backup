@@ -180,17 +180,20 @@ async function holdCapture(
 }
 
 export async function saveSocialCaptures(db: Archive, posts: SocialCapture[], onRestricted?: () => void) {
-  const tx = db.transaction(['localCaptures', 'mediaRefs', 'mediaFiles', 'sources', 'drafts', 'heldEvents', 'outbox', 'meta'], 'readwrite');
+  const tx = db.transaction(['localCaptures', 'mediaRefs', 'mediaFiles', 'sources', 'drafts', 'heldEvents', 'xMatches', 'outbox', 'meta'], 'readwrite');
   for (const post of posts) {
     const key = post.source + ':' + post.id;
     const previous = await tx.objectStore('localCaptures').get(key);
     if (previous?.visibility === 'public' && post.visibility === 'unknown') continue;
     await rememberVideos(tx, key, post);
     const eventId = await tx.objectStore('sources').get(key);
-    if (eventId && post.visibility === 'private') {
+    if (eventId && post.visibility === 'private' && !await tx.objectStore('xMatches').getKey(key)) {
       if (onRestricted && !await tx.objectStore('heldEvents').getKey(eventId)) onRestricted();
       await holdCapture(tx, eventId, key);
-    } else if (eventId && !await tx.objectStore('heldEvents').getKey(eventId)) continue;
+    } else if (eventId && !await tx.objectStore('heldEvents').getKey(eventId)) {
+      if (post.visibility === 'private') await tx.objectStore('localCaptures').put(post, key);
+      continue;
+    }
     await tx.objectStore('localCaptures').put(post, key);
     if (post.visibility === 'public') await tx.objectStore('drafts').put(post, key);
     else {
@@ -304,7 +307,7 @@ export async function dump(db: Archive, pubkey: string) {
     'x-sources.json': json(Object.fromEntries(sources.flatMap((k, i) => k.startsWith('x:') ? [[k, ids[i]]] : []))),
     'social-sources.json': json(Object.fromEntries(sources.flatMap((k, i) => k.startsWith('x:') ? [] : [[k, ids[i]]]))),
     'profile-captures.json': json(captures),
-    'matched-x-posts.json': json(matches),
+    'matched-x-posts.json': json(matches.filter(post => !('source' in post))),
     'unsigned-x-posts.json': json(drafts.filter(post => !('source' in post))),
     'pending-deliveries.json': json(pending),
   };

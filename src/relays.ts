@@ -5,6 +5,7 @@ import { errorMessage, type Archive, type Entry, type RelayKindFilter } from './
 import {
   HistoryCursor,
   normalizeRelayUrlKey,
+  relayRetryDeadline,
   relaySource,
   SOURCE_PRIORITY_RELAY,
   RateLimitAwarePool,
@@ -48,10 +49,10 @@ export function relayErrorMessage(url: string, error: unknown) {
     return message;
   }
 }
-export function publish(relay: string, event: Event) {
+export function publish(relay: string, event: Event, connection = pool) {
   if (!verifyEvent(event)) throw Error('Could not verify who created this item.');
   return new SimplePoolNostrRelayTransport({
-    pool,
+    pool: connection,
     getRelays: () => [relay],
     publishTimeoutMs: 8000,
   }).publish(event);
@@ -59,8 +60,14 @@ export function publish(relay: string, event: Event) {
 
 // Use the concrete subscription for history. A pool can synthesize aggregate
 // EOSE on disconnect. Only wire EOSE may advance a durable archive cursor.
-export async function readPage(url: string, filter: Filter, connection = pool) {
-  const relay = await connection.ensureRelay(url, { connectionTimeout: 7000 });
+export async function readPage(
+  url: string,
+  filter: Filter,
+  connection = pool,
+  timeoutMs = 10000,
+  onEvent?: (event: Event) => void,
+) {
+  const relay = await connection.ensureRelay(url, { connectionTimeout: Math.min(7000, timeoutMs) });
   return new Promise<RelayPage>((resolve, reject) => {
     const id = crypto.randomUUID();
     let subscription: ReturnType<typeof relay.subscribe> | undefined,
@@ -73,7 +80,7 @@ export async function readPage(url: string, filter: Filter, connection = pool) {
       if (subscription && relay.hasSubscription(id)) subscription.close();
       resolve({ events: [...events.values()], complete, reason, throttle: throttle ?? null });
     };
-    const timer = setTimeout(() => finish(false, 'Relay timed out before EOSE.'), 10000);
+    const timer = setTimeout(() => finish(false, 'Relay timed out before EOSE.'), timeoutMs);
     try {
       subscription = relay.subscribe([filter], {
         id,
@@ -84,8 +91,12 @@ export async function readPage(url: string, filter: Filter, connection = pool) {
             (!filter.ids || filter.ids.includes(event.id)) &&
             event.created_at <= (filter.until ?? Infinity) &&
             event.created_at >= (filter.since ?? 0)
-          )
-            events.set(event.id, event);
+          ) {
+            if (!events.has(event.id)) {
+              events.set(event.id, event);
+              onEvent?.(event);
+            }
+          }
           if (events.size > (filter.limit ?? Infinity))
             finish(false, 'Relay exceeded the requested page size.');
         },
@@ -97,6 +108,87 @@ export async function readPage(url: string, filter: Filter, connection = pool) {
       reject(e);
     }
   });
+}
+
+export interface OwnNotesOptions {
+  urls: string[];
+  pubkey: string;
+  windows: { since: number; until?: number }[];
+  maxWaitMs?: number;
+  graceAfterFirstMs?: number;
+}
+
+/**
+ * Subscribe to the account's own notes and comments across selected relays for bounded time windows.
+ * Uses a dedicated temporary pool so background history syncs and idle disconnects stay independent.
+ */
+export async function readOwnNotes({
+  urls,
+  pubkey,
+  windows,
+  maxWaitMs = 1200,
+  graceAfterFirstMs = 350,
+}: OwnNotesOptions) {
+  const seen = new Map<string, { event: Event; relay: string }>();
+  const throttled = new Map<string, number>();
+  if (!urls.length || !windows.length)
+    return { events: [] as { event: Event; relay: string }[], completed: false, throttled };
+  const connections = new RateLimitAwarePool();
+  let completed = false,
+    settled = false;
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => {
+    finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      clearTimeout(graceTimer);
+      resolve();
+    };
+  });
+  hardTimer = setTimeout(finish, maxWaitMs);
+  const queries = urls.map(async (url) => {
+    for (const window of windows) {
+      if (settled) return;
+      const filter: Filter = {
+        authors: [pubkey],
+        kinds: [1, 1111],
+        since: window.since,
+        ...(window.until !== undefined && { until: window.until }),
+        limit: 200,
+      };
+      try {
+        const page = await readPage(url, filter, connections, maxWaitMs, (event) => {
+          if (!seen.has(event.id)) seen.set(event.id, { event, relay: url });
+        });
+        for (const event of page.events) {
+          if (!seen.has(event.id)) seen.set(event.id, { event, relay: url });
+        }
+        if (page.throttle) {
+          const until = relayRetryDeadline(page.throttle);
+          throttled.set(url, Math.max(throttled.get(url) ?? 0, until));
+          return;
+        }
+        if (!page.complete) return;
+      } catch {
+        return;
+      }
+    }
+    if (!settled) {
+      completed = true;
+      graceTimer ??= setTimeout(finish, graceAfterFirstMs);
+    }
+  });
+  try {
+    await Promise.race([Promise.allSettled(queries).then(finish), done]);
+  } finally {
+    clearTimeout(hardTimer);
+    clearTimeout(graceTimer);
+    connections.destroy();
+  }
+  return { events: [...seen.values()], completed, throttled };
 }
 
 async function finishImport(db: Archive, key: string[], scope: string, through: number) {

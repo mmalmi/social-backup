@@ -19,6 +19,7 @@ export async function deliverPending(
   progress?: RelayProgress,
   allowRelay: (conf: Settings) => boolean = conf => conf.relays.includes(url),
   writeOnly = false,
+  connection = pool,
 ) {
   // A kind-limited import cannot establish presence of the entire broadcast queue.
   const have = imported?.kinds ? undefined : imported?.have;
@@ -40,7 +41,7 @@ export async function deliverPending(
         throw Error('Queued event is missing from the archive.');
       }
       try {
-        await publish(url, event);
+        await publish(url, event, connection);
       } catch (error) {
         if (progress && rejectedForAge(errorMessage(error))) {
           const prior = progress.ageRejections;
@@ -58,7 +59,7 @@ export async function deliverPending(
       }
       await tx.done;
     },
-    connected: () => !!pool.listConnectionStatus().get(normalizeURL(url)),
+    connected: () => !!connection.listConnectionStatus().get(normalizeURL(url)),
     onProgress(state) {
       if (!progress) return;
       progress.sent = (previous.sent ?? 0) + state.sent;
