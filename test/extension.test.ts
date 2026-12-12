@@ -27,7 +27,7 @@ import { relayRetryDeadline as retryDeadline } from 'nostr-pubsub';
 import { build } from 'esbuild';
 import { svelte } from '../scripts/svelte.ts';
 import { Window, type HTMLButtonElement } from 'happy-dom';
-import { publicProfileHTML, publicTweetHTML } from './fixtures.ts';
+import { publicProfileHTML, publicThreadHTML, publicTweetHTML, publicTweetRecord } from './fixtures.ts';
 import { DEFAULT_RELAYS } from '../src/default-relays.ts';
 import { syncedAt } from '../src/relay-summary.ts';
 import { DEFAULT_BLOSSOM_SERVER } from '../src/media-refs.ts';
@@ -3286,6 +3286,64 @@ test('unavailable own quote stays a local draft, and resolves when the original 
     assert.equal(await db.count('drafts'), 0);
   } finally {
     db.close();
+    await success('logout', { pubkey: owner });
+  }
+});
+
+test('a profile showing only the start of an X thread recovers both public self-replies and their flowers', async t => {
+  const secret = generateSecretKey(), owner = getPublicKey(secret);
+  const relayURL = 'wss://collapsed-thread.example/';
+  fixtureRelay(relayURL);
+  const time = 1700000000;
+  const reply = (id: string, parent: string, fields: object = {}, author = 'alice') =>
+    publicTweetRecord(author, id, 'Part ' + id, time, [], {
+      reply_to_results: { rest_id: parent },
+      reply_to_user_results: { result: { core: { screen_name: 'Alice' } } },
+      ...fields,
+    });
+  let conversation = '';
+  const reads: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    reads.push(String(input));
+    assert.equal(init?.credentials, 'omit');
+    const response = new Response(publicTweetHTML('alice', '100', 'Part 100', time) + conversation,
+      { headers: { 'content-type': 'text/html' } });
+    Object.defineProperty(response, 'url', { value: String(input) });
+    return response;
+  });
+  await success('login', { key: nsecEncode(secret) });
+  await success('settings', { pubkey: owner, handle: 'alice', capture: true, relaySync: false, relays: relayURL });
+  const db = await openArchive('nostr-backup-' + owner);
+  try {
+    const capture = () => success('capture', { posts: [{ author: 'alice', id: '100', time, text: 'Start' }] }, x);
+    await capture(); // The root was already saved before the replies appeared.
+    conversation = publicThreadHTML(
+      reply('102', '101'), reply('101', '100'), reply('101', '100'),
+      reply('103', '100', {}, 'bob'), reply('104', '103'), reply('105', '999'),
+      reply('106', '100', { exclusive_tweet_results: {} }), reply('107', '106'),
+      reply('108', '100', { reply_to_user_results: { result: { core: { screen_name: 'bob' } } } }),
+      reply('109', '100', { quoted_tweet_results: { result: reply('110', '100') }, details: null }),
+    );
+    await capture();
+    const page = 'https://x.com/alice/status/100';
+    const ids = Array.from({ length: 11 }, (_, i) => String(i + 100));
+    assert.deepEqual(await success('savedPosts', { ids }, { ...x, url: page, tab: { id: 2, url: page } }),
+      ['100', '101', '102'].map(id => ({ id, onNostr: true })));
+    const [root, first, second] = await Promise.all(ids.slice(0, 3).map(async id =>
+      (await db.get('events', (await db.get('sources', 'x:' + id))!))!));
+    assert.deepEqual(second.tags.filter(([key]) => key === 'e'), [
+      ['e', root.id, '', 'root', owner], ['e', first.id, '', 'reply', owner],
+    ]);
+    conversation = publicThreadHTML(reply('111', '100'), reply('112', '111'));
+    await success('capture', { posts: [
+      { author: 'alice', id: '100', time, text: 'Start' },
+      { author: 'alice', id: '111', time, text: 'Restricted', visibility: 'private' },
+    ] }, x);
+    assert.deepEqual(await success('savedPosts', { ids: ['111', '112'] }, x), [{ id: '111', onNostr: false }]);
+    assert.deepEqual(reads, [page, page, page]);
+  } finally {
+    db.close();
+    await idle();
     await success('logout', { pubkey: owner });
   }
 });

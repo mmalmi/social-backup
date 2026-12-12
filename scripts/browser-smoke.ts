@@ -214,7 +214,7 @@ try {
   const profile = currentArticle('alice', '123', 'Hello<br>backup <img alt="🌲">') + article('bob', '456', 'Foreign content');
   await js("history.pushState(null,'','/alice');document.body.innerHTML=arguments[0]", profile);
   try {
-    await waitFor(() => saved.length === 1, 'published X event');
+    await waitFor(() => saved.length === 3, 'published X post and both collapsed self-replies');
   } catch (error) {
     console.error(
       'Capture page:',
@@ -235,23 +235,31 @@ try {
     );
     throw error;
   }
-  assert.equal(saved[0].content, 'Hello\nbackup 🌲');
+  const head = saved.find(event => event.content === 'Hello\nbackup 🌲');
+  const first = saved.find(event => event.content === 'Part 124');
+  const second = saved.find(event => event.content === 'Part 125');
+  assert.ok(head && first && second);
+  assert.ok(second.tags.some(([name, value, , mark]) => name === 'e' && mark === 'reply' && value === first.id));
   await waitFor(() => js(`return !!document.querySelector('[role="group"] [data-social-backup-saved="123"][role="link"]')`), 'saved flower on the verified X post');
+  await js("history.pushState(null,'','/alice/status/123');document.body.innerHTML=arguments[0]",
+    profile + '<ul><li>' + replyRow('alice', '124', 'First') + replyRow('alice', '125', 'Second') + '</li></ul>');
+  await waitFor(() => js(`return [...document.querySelectorAll('[role="group"] [data-social-backup-saved][role="link"]')]
+    .map(node => node.getAttribute('data-social-backup-saved')).join() === '123,124,125'`), 'a flower on every part of the thread');
   const thread = '<ul><li>' + replyRow('bob', '456', 'Parent') +
     replyRow('alice', '1742020000000000000', 'Timeline preview') + '</li></ul>';
   await js("history.pushState(null,'',arguments[0]);document.body.innerHTML=arguments[1]", replies, thread);
-  await waitFor(() => saved.length === 2, 'verified reply on the Replies tab');
-  assert.equal(saved[1].kind, 1111);
-  assert.equal(saved[1].content, 'Verified reply');
-  assert.ok(saved[1].tags.some(([name, value]) => name === 'i' && value === 'https://x.com/bob/status/456'));
+  await waitFor(() => saved.length === 4, 'verified reply on the Replies tab');
+  assert.equal(saved[3].kind, 1111);
+  assert.equal(saved[3].content, 'Verified reply');
+  assert.ok(saved[3].tags.some(([name, value]) => name === 'i' && value === 'https://x.com/bob/status/456'));
   await waitFor(() => js(`return !!document.querySelector('[role="group"] [data-social-backup-saved="1742020000000000000"][role="link"]')`), 'saved flower on the reply');
   await go(options);
   await waitFor(
     () =>
       js(
-        "return document.querySelector('#events')?.textContent==='3' && !!document.querySelector('#onlineState')?.textContent.includes('up to date')",
+        "return document.querySelector('#events')?.textContent==='5' && !!document.querySelector('#onlineState')?.textContent.includes('up to date')",
       ),
-    'three archived events and acknowledged delivery',
+    'five archived events and acknowledged delivery',
   );
   await go(new URL('wallet.html', options).href);
   await waitFor(() => js("return Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim()==='Enable wallet')"), 'wallet opens for the signed-in account');

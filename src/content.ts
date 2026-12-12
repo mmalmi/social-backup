@@ -187,6 +187,8 @@ function startCapture() {
           seen.set(post.id, { snapshot, public: post.visibility === 'public' });
         }
         marks.refresh(posts.map((post) => post.id));
+        // A collapsed X thread can also save replies now visible on another route.
+        if (network === 'x') marks.refresh();
         schedule();
         while (seen.size > 2000) seen.delete(seen.keys().next().value!);
       }
@@ -294,13 +296,18 @@ function startCapture() {
     attributeFilter: ['href', 'datetime', 'data-testid', 'src', 'poster', 'aria-label', 'role', 'aria-hidden', 'title', 'srcset'],
   });
   addEventListener('scroll', schedule, { capture: true, passive: true });
-  addEventListener('popstate', () => void configure());
-  addEventListener('pageshow', () => void configure());
+  function revisit() {
+    // The profile tab may have saved the rest of an open thread in the meantime.
+    if (network === 'x') marks.refresh();
+    void configure();
+  }
+  addEventListener('popstate', revisit);
+  addEventListener('pageshow', revisit);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) void configure();
+    if (!document.hidden) revisit();
   });
   // Also handles SPA navigation between two timelines which leave the article tree mounted.
-  addEventListener('focus', () => void configure());
+  addEventListener('focus', revisit);
   void configure();
 }
 

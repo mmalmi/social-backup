@@ -33,7 +33,7 @@ const LOOKS: Record<Kind, { size: number; flower: boolean; style: string }> = {
 export function createSavedMarks(network: 'x' | SocialNetwork, ask: Ask, open: (id: string) => void, doc: Document = document) {
   // Saved posts, and whether each has a public copy on Nostr.
   const saved = new Map<string, boolean>();
-  const asking = new Set<string>();
+  const asking = new Map<string, string[]>();
   // A post that is not saved or not public yet is asked about again later, or as soon as it has been captured.
   const retryAt = new Map<string, number>();
   // When the backup last said that it lacks a post, and the posts found by the latest scan.
@@ -132,7 +132,7 @@ export function createSavedMarks(network: 'x' | SocialNetwork, ask: Ask, open: (
       .filter((id) => !saved.get(id) && !asking.has(id) && (retryAt.get(id) ?? 0) <= now)
       .slice(0, 50);
     if (unknown.length) {
-      for (const id of unknown) asking.add(id);
+      for (const id of unknown) asking.set(id, unknown);
       const active = generation;
       void ask(unknown)
         .catch(() => undefined)
@@ -144,6 +144,8 @@ export function createSavedMarks(network: 'x' | SocialNetwork, ask: Ask, open: (
             if (typeof hit?.id === 'string') hits.set(hit.id, hit.onNostr === true);
           let changed = false;
           for (const id of unknown) {
+            // A capture or tab switch can invalidate a lookup still in flight.
+            if (asking.get(id) !== unknown) continue;
             asking.delete(id);
             const onNostr = hits.get(id);
             if (onNostr !== undefined) {
@@ -168,9 +170,12 @@ export function createSavedMarks(network: 'x' | SocialNetwork, ask: Ask, open: (
     // The page reuses its elements for other posts as it scrolls.
     for (const node of doc.querySelectorAll('[' + MARK + ']')) if (!kept.has(node)) node.remove();
   }
-  /** These posts were just captured: ask about them again on the next scan. */
-  function refresh(ids: string[]) {
-    for (const id of ids) retryAt.delete(id);
+  /** Recheck local misses and pending posts. Public copies stay cached. */
+  function refresh(ids = visible) {
+    for (const id of ids) {
+      retryAt.delete(id);
+      asking.delete(id);
+    }
   }
   /** The posts found by the latest scan that the backup lacks, each with when the backup last said so. */
   function unsaved() {

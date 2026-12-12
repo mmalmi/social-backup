@@ -16,8 +16,7 @@ function tweetRecord(html: string) {
   return JSON.parse(JSON.parse(data))?.data?.tweet_result_by_rest_id?.result;
 }
 
-function extractedPost(html: string, author: string, id: string): Capture | undefined {
-  const record = tweetRecord(html);
+function extractedPost(record: ReturnType<typeof tweetRecord>, author: string, id: string): Capture | undefined {
   const user = record?.core?.user_results?.result;
   if (
     record?.__typename !== 'Tweet' ||
@@ -162,7 +161,7 @@ export async function readPublicXProfile(handle: string, fetcher = fetch, signal
   return publicXProfile(await readPublicPage(response), handle);
 }
 
-export async function readPublicXOriginal(
+async function originalPage(
   author: string,
   id: string,
   fetcher = fetch,
@@ -175,8 +174,68 @@ export async function readPublicXOriginal(
     cache: 'no-store',
     signal,
   });
-  if (response.url.toLowerCase() !== url) return;
-  return extractedPost(await readPublicPage(response), author, id);
+  if (response.url.toLowerCase() !== url) return '';
+  return readPublicPage(response);
+}
+
+export async function readPublicXOriginal(author: string, id: string, fetcher = fetch, signal = AbortSignal.timeout(6000)) {
+  return extractedPost(tweetRecord(await originalPage(author, id, fetcher, signal)), author, id);
+}
+
+function* conversationTweets(html: string) {
+  // Only direct timeline items, never quoted or recommended posts inside them.
+  for (const [literal] of html.matchAll(/"\{\\"data\\":\{\\"threaded_conversation_with_injections_v2\\":(?:[^"\\]|\\.)*"/g)) {
+    try {
+      const thread = JSON.parse(JSON.parse(literal)).data.threaded_conversation_with_injections_v2;
+      for (const step of thread.instructions) {
+        if (step?.__typename !== 'TimelineAddEntries') continue;
+        for (const entry of step.entries) {
+          const content = entry?.content;
+          const items = content?.items ?? [{ item: content }];
+          for (const row of items) {
+            const tweet = row?.item?.content?.tweet_results?.result;
+            if (tweet) yield tweet;
+          }
+        }
+      }
+    } catch { /* Partial conversation data must not lose the verified original. */ }
+  }
+}
+
+/** Profiles can collapse an entire thread to its first post. Only profile backup
+ * follows self-replies in the signed-out original, never proof checks or tips. */
+export async function readPublicXThread(author: string, id: string, fetcher = fetch): Promise<Capture[]> {
+  const html = await originalPage(author, id, fetcher);
+  const record = tweetRecord(html);
+  const root = extractedPost(record, author, id);
+  if (!root) return [];
+  const userId = record.core.user_results.result.rest_id;
+  const children = new Map<string, Capture[]>();
+  const seen = new Set([id]);
+  for (const tweet of conversationTweets(html)) {
+    try {
+      const childId = tweet?.rest_id;
+      const user = tweet?.core?.user_results?.result;
+      if (typeof childId !== 'string' || !/^\d{1,20}$/.test(childId) || seen.has(childId) ||
+          user?.privacy?.protected !== false || (userId && user.rest_id !== userId)) continue;
+      const reply = extractedPost(tweet, author, childId);
+      if (reply?.replyTo?.author !== author || reply.text.length > 120000) continue;
+      seen.add(childId);
+      const parent = reply.replyTo.id;
+      const siblings = children.get(parent) ?? [];
+      siblings.push(reply);
+      children.set(parent, siblings);
+    } catch { /* An incomplete item does not invalidate its siblings. */ }
+  }
+  // X may return replies out of order. Every edge must lead back to this post.
+  const posts = [root];
+  for (const post of posts) {
+    for (const child of children.get(post.id) ?? []) {
+      if (posts.length === 50) return posts;
+      posts.push(child);
+    }
+  }
+  return posts;
 }
 
 async function readPublicPage(response: Response) {

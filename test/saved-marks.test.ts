@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
-import { article, currentArticle } from './fixtures.ts';
+import { article, currentArticle, replyRow } from './fixtures.ts';
 import { createSavedMarks } from '../src/saved-marks.ts';
 
 const MARK = '[data-social-backup-saved]';
@@ -76,6 +76,34 @@ test('X marks only the user’s own saved posts, and a click on the mark opens t
   assert.equal(doc.querySelectorAll(MARK).length, 1);
   marks.reset();
   assert.equal(doc.querySelectorAll(MARK).length, 0);
+});
+
+test('flowers refresh when a thread is saved in another tab, even during a stale lookup', async t => {
+  const first = '1742000000000000000', second = '1742100000000000000';
+  const doc = page(t, 'https://x.com/me/status/123', '<ul><li>' +
+    replyRow('me', first, 'First') + replyRow('me', second, 'Second') + '</li></ul>');
+  const store = backup([first]);
+  const stale = Promise.withResolvers<void>();
+  const marks = createSavedMarks('x', async ids => {
+    const snapshot = await store.ask(ids);
+    if (store.asked.length === 2) await stale.promise;
+    return snapshot;
+  }, store.open, doc);
+  marks.scan('me');
+  await settle();
+  assert.equal(doc.querySelectorAll(MARK).length, 1);
+  marks.refresh();
+  marks.scan('me');
+  await settle();
+  store.saved.push(second);
+  marks.refresh();
+  marks.scan('me');
+  await settle();
+  stale.resolve();
+  await settle();
+  assert.deepEqual(store.asked, [[first, second], [second], [second]]);
+  assert.deepEqual([...doc.querySelectorAll('[role="group"] ' + MARK)].map(node =>
+    node.getAttribute('data-social-backup-saved')), [first, second]);
 });
 
 test('a failed lookup leaves the page alone and is not repeated at once', async (t) => {

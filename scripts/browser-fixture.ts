@@ -7,7 +7,12 @@ import { createServer as httpServer } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { profileHTML, publicTweetHTML } from '../test/fixtures.ts';
+import { profileHTML, publicThreadHTML, publicTweetHTML, publicTweetRecord } from '../test/fixtures.ts';
+
+const followUp = (id: string, parent: string) => publicTweetRecord('alice', id, 'Part ' + id, 1704164645, [], {
+  reply_to_results: { rest_id: parent },
+  reply_to_user_results: { result: { core: { screen_name: 'alice' } } },
+});
 
 export async function startBrowserFixture() {
   const dir = await mkdtemp(join(tmpdir(), 'social-backup-test-tls-'));
@@ -18,7 +23,8 @@ export async function startBrowserFixture() {
       '-subj', '/CN=x.com', '-days', '1', '-keyout', key, '-out', cert], { stdio: 'ignore' });
     tls = httpsServer({ key: await readFile(key), cert: await readFile(cert) }, (req, res) => {
       const body = req.headers.host === 'ordinary.example' ? '<main>Ordinary page</main><iframe srcdoc="<p>Embedded page</p>"></iframe>' :
-        req.url === '/alice/status/123' ? publicTweetHTML('alice', '123', 'Hello\nbackup 🌲', 1704164645) :
+        req.url === '/alice/status/123' ? publicTweetHTML('alice', '123', 'Hello\nbackup 🌲', 1704164645) +
+          publicThreadHTML(followUp('124', '123'), followUp('125', '124')) :
         req.url === '/alice/status/1742020000000000000' ? publicTweetHTML('alice', '1742020000000000000', 'Verified reply', 1704171520, [], {
           reply_to_results: { rest_id: '456' }, reply_to_user_results: { result: { core: { screen_name: 'Bob' } } },
         }) :

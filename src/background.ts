@@ -49,7 +49,7 @@ import { siteIcon, siteState, type PageReport, type TabReport } from './site-sta
 import { instagramPermalink } from './instagram.ts';
 import { ownOriginal, quoteTargets, replyTarget, resolveQuotes, targetKey } from './quotes.ts';
 import { readQuoteOriginal, verifySocialCapture } from './quote-originals.ts';
-import { readPublicXOriginal, readPublicXProfile } from './x-audience.ts';
+import { readPublicXOriginal, readPublicXProfile, readPublicXThread } from './x-audience.ts';
 import { shareableMediaHashes } from './legacy-x.ts';
 import { identity, hex, unhex, handlePattern, isOwnEvent, matchesRelayKind, parseRelayKinds, relayKindScope, relayList, xTemplate } from './model.ts';
 import { deliverBlossom, queueBlossom } from './blossom-sync.ts';
@@ -1529,16 +1529,22 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       if (!(await sessionKey())) throw Error('Capture is paused in read-only mode.');
       if (!Array.isArray(msg.posts) || msg.posts.length > 50) throw Error('Invalid capture batch.');
       const verified: Capture[] = [];
+      const threadReplies = new Map<string, Capture>();
       if (network === 'x') {
         for (const post of msg.posts) {
           if ('source' in post) throw Error('Invalid capture source.');
           xTemplate(post, handle);
         }
-        // Confirm audience outside the writer so a slow site cannot block settings or relay imports.
+        // A visible post gets its own audience check. Never replace a restricted
+        // or unverified row with a copy embedded in another post's conversation.
+        const visible = new Set(msg.posts.map(post => post.id));
         for (let start = 0; start < msg.posts.length; start += 4) {
           const group = await Promise.all(msg.posts.slice(start, start + 4).map(async post => {
             if (post.visibility === 'private') return post.truncated ? undefined : post;
-            const original = await readPublicXOriginal(handle, post.id).catch(() => undefined);
+            const [original, ...replies] = await readPublicXThread(handle, post.id).catch(() => []);
+            for (const reply of replies) {
+              if (!visible.has(reply.id) && threadReplies.size < 50) threadReplies.set(reply.id, reply);
+            }
             if (original) return original;
             return post.truncated ? undefined : { ...post, visibility: 'unknown' as const };
           }));
@@ -1556,6 +1562,16 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       // Only a verification post the user chose to publish links the X account (a NIP-39 claim).
       const proof = network === 'x' ? verified.filter(post => post.visibility === 'public' && isProofPost(post.text, conf.pubkey))
         .sort((a, b) => BigInt(a.id) > BigInt(b.id) ? -1 : 1)[0] : undefined;
+      if (threadReplies.size) {
+        // The reader returns parents first. A private or unverified visible
+        // post also cuts off any replies reached only through that post.
+        const confirmed = new Set(verified.filter(post => post.visibility === 'public').map(post => post.id));
+        for (const reply of threadReplies.values()) {
+          if (!reply.replyTo || !confirmed.has(reply.replyTo.id)) continue;
+          verified.push(reply);
+          confirmed.add(reply.id);
+        }
+      }
       await write(async () => {
         const current = await settings();
         const active = network === 'x' ? current : current.social?.[network];
