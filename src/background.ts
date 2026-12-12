@@ -2294,8 +2294,17 @@ async function attachOpenProfileTabs() {
     if (conf.pubkey && siteState(site, conf, true).level) showSiteState(tab, { site, stale: true }, conf, true);
   }
 }
+async function attachOpenSignerTabs() {
+  const tabs = (await api.tabs.query({ url: 'https://*/*' })).filter(tab => tab.id !== undefined);
+  if (!tabs.length) return;
+  await Promise.allSettled(tabs.map(async tab => {
+    await api.scripting.executeScript({ target: { tabId: tab.id! }, files: ['bridge.js'] });
+    await api.scripting.executeScript({ target: { tabId: tab.id! }, world: 'MAIN', files: ['provider.js'] });
+  }));
+}
 api.runtime.onInstalled.addListener(() => {
   void attachOpenProfileTabs();
+  void attachOpenSignerTabs().catch(() => {});
   void arm();
   void kick();
 });

@@ -86,7 +86,7 @@ interface ExtensionAPI {
     onRemoved: Listener<(id: number) => void>;
   };
   scripting: {
-    executeScript(options: {target: {tabId: number}; files: string[]}): Promise<unknown[]>;
+    executeScript(options: {target: {tabId: number}; files: string[]; world?: 'MAIN'}): Promise<unknown[]>;
     executeScript<A extends unknown[], R>(options: {
       target: { tabId: number };
       world?: 'MAIN';

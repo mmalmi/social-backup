@@ -19,7 +19,7 @@ import {
 import { nsecEncode, npubEncode, noteEncode, decode } from 'nostr-tools/nip19';
 import { NostrEventStore } from '@hashtree/nostr';
 import { hex } from '../src/model.ts';
-import { permissionDecision, savePermission } from '../src/signer-storage.ts';
+import { permissionDecision, permissionLabel, savePermission } from '../src/signer-storage.ts';
 import { readOnlyStore } from '../src/blocks.ts';
 import { append, openArchive, readRoot, stagePosts } from '../src/archive.ts';
 import { Reconciliation } from 'nostr-pubsub-reconcile';
@@ -188,7 +188,8 @@ function approvalScreen() {
 type Injection = {
   world?: 'MAIN';
   target: { tabId: number };
-  func: Function;
+  func?: Function;
+  files?: string[];
   args?: unknown[];
 };
 const storageChanged = listener<(changes: object, area: string) => void>();
@@ -940,6 +941,115 @@ test('the extension injects window.nostr and the page signs a login event throug
   await success('forgetPermissions', { account: pubkey, origin });
   await success('lock');
   await assert.rejects(site.eval('window.nostr.getPublicKey()'), /locked/);
+});
+test('extension reload re-attaches the signer bridge on open HTTPS tabs without stale-context failures', async (t) => {
+  assert.equal(permissionLabel(1018), 'poll votes');
+  assert.equal(permissionLabel(1068), 'polls');
+
+  const injections: Array<{ tabId: number; files?: string[]; world?: 'MAIN' }> = [];
+  t.mock.method(api.tabs, 'query', async (options?: { url?: string | string[] }) => {
+    if (options?.url === 'https://*/*') return [{ id: 42, url: 'https://social.iris.to/' }];
+    return [];
+  });
+  t.mock.method(api.scripting, 'executeScript', async (options: Injection) => {
+    injections.push({ tabId: options.target.tabId, files: options.files, world: options.world });
+    return [];
+  });
+  await api.storage.session.clear();
+  for (const fn of api.runtime.onInstalled.list) fn();
+  await until(() => injections.length === 2);
+  assert.deepEqual(injections, [
+    { tabId: 42, files: ['bridge.js'], world: undefined },
+    { tabId: 42, files: ['provider.js'], world: 'MAIN' },
+  ]);
+  const sessionGrants = Object.keys(await api.storage.session.get(null)).filter((k) => k.startsWith('grant-'));
+  assert.deepEqual(sessionGrants, []);
+
+  // Simulate an open tab whose old bridge lives in an invalidated isolated world
+  // after an extension update, plus a fresh bridge attached in a new isolated world.
+  const origin = 'https://social.iris.to';
+  const tab = { id: 42, url: origin + '/' };
+  const site = new Window({ url: tab.url });
+  t.after(() => site.happyDOM.abort());
+  const pageWindow = site.eval('window');
+  site.addEventListener(
+    'message',
+    (event) => {
+      if ('source' in event && event.source === site)
+        Object.defineProperty(event, 'source', { value: pageWindow });
+    },
+    true,
+  );
+  await success('login', { key: nsecEncode(key) });
+  await savePermission(pubkey, origin, 1018, true);
+  const sender = { id: extensionId, tab, url: tab.url, frameId: 0 };
+  t.mock.method(api.tabs, 'get', async () => tab);
+
+  const [bridgeBundle, providerBundle] = await Promise.all(
+    ['bridge', 'provider'].map((entry) =>
+      build({ entryPoints: ['src/' + entry + '.ts'], bundle: true, write: false, format: 'iife' }),
+    ),
+  );
+  const bridgeCode = bridgeBundle.outputFiles[0].text;
+  const providerCode = providerBundle.outputFiles[0].text;
+
+  // World 1 (stale pre-reload isolated world): installed while live, then invalidated.
+  const staleRuntime: { id?: string; sendMessage: () => Promise<never> } = {
+    id: extensionId,
+    sendMessage: () => Promise.reject(Error('Extension context invalidated.')),
+  };
+  Object.defineProperty(site, 'chrome', { value: { runtime: staleRuntime }, configurable: true });
+  site.eval(bridgeCode);
+  site.eval(providerCode);
+  staleRuntime.id = undefined;
+
+  // Without a replacement bridge, the stale world tells the user to reload the page.
+  await assert.rejects(
+    site.eval('window.nostr.getPublicKey()'),
+    /Account access is unavailable\. Reload this page and try again\./,
+  );
+
+  // World 2 (fresh post-reload isolated world): clear globalThis.socialBackupBridge to mimic
+  // a separate Chromium isolated world that cannot abort World 1's controller directly.
+  site.eval('delete globalThis.socialBackupBridge');
+  Object.defineProperty(site, 'chrome', {
+    value: {
+      runtime: {
+        id: extensionId,
+        sendMessage: ({ type, ...body }: Message) => call(type, body, sender),
+      },
+    },
+    configurable: true,
+  });
+  site.eval(bridgeCode);
+
+  const pollVote = {
+    kind: 1018,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [['e', 'ab'.repeat(32)], ['response', 'opt1']],
+    content: '',
+  };
+  const signedVote = await site.eval('window.nostr.signEvent(' + JSON.stringify(pollVote) + ')');
+  assert.equal(signedVote.kind, 1018);
+  assert.equal(signedVote.pubkey, pubkey);
+  assert.ok(verifyEvent(structuredClone(signedVote)));
+
+  // Specific registerBridge errors from background are surfaced instead of masked.
+  Object.defineProperty(site, 'chrome', {
+    value: {
+      runtime: {
+        id: extensionId,
+        sendMessage: async () => ({ ok: false, error: 'The active profile is changing. Try again.' }),
+      },
+    },
+    configurable: true,
+  });
+  site.eval(bridgeCode);
+  await assert.rejects(
+    site.eval('window.nostr.getPublicKey()'),
+    /The active profile is changing\. Try again\./,
+  );
+  await success('forgetPermissions', { account: pubkey, origin });
 });
 function installPageStorage(page: Window) {
   for (const [name, value] of Object.entries({

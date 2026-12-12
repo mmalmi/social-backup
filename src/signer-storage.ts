@@ -30,7 +30,8 @@ export const LOGIN = -1;
 export const ALL_SIGNING = -2;
 const names: Record<number, string> = {
   [LOGIN]: 'login', [ALL_SIGNING]: 'all signing requests', 0: 'profile changes', 1: 'posts', 3: 'follow list changes',
-  5: 'event deletions', 6: 'reposts', 7: 'reactions', 16: 'reposts', 1111: 'comments', 9734: 'zap requests',
+  5: 'event deletions', 6: 'reposts', 7: 'reactions', 16: 'reposts', 1018: 'poll votes', 1068: 'polls',
+  1111: 'comments', 9734: 'zap requests',
   22242: 'relay sign-ins', 24242: 'media uploads', 27235: 'HTTP requests', 30023: 'articles', 30078: 'app data',
 };
 export const permissionLabel = (kind: number) => names[kind] ?? 'kind ' + kind + ' events';
