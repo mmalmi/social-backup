@@ -14,7 +14,7 @@ import {
 } from 'nostr-tools/pure';
 import { nsecEncode, npubEncode } from 'nostr-tools/nip19';
 import { startBrowserFixture } from './browser-fixture.ts';
-import { article, currentArticle } from '../test/fixtures.ts';
+import { article, currentArticle, replyRow } from '../test/fixtures.ts';
 import './build.ts';
 
 const browser = process.argv[2] ?? 'chrome';
@@ -144,7 +144,9 @@ try {
   const scripts = await js('return (globalThis.browser ?? chrome).runtime.getManifest().content_scripts');
   assert.ok(Array.isArray(scripts));
   const globalScripts = scripts.filter(entry => entry.matches.includes('https://*/*'));
-  assert.deepEqual(globalScripts.flatMap(entry => entry.js).sort(), ['bridge.js', 'provider.js']);
+  // Firefox may expand manifest paths to absolute extension URLs.
+  assert.deepEqual(globalScripts.flatMap(entry => entry.js).map(file => new URL(file, options).href).sort(),
+    ['bridge.js', 'provider.js'].map(file => new URL(file, options).href));
   assert.ok(globalScripts.every(entry => !entry.all_frames));
   const grants = await js("return (globalThis.browser ?? chrome).storage.session.get(null).then(items => Object.keys(items).filter(key => key.startsWith('grant-')))");
   assert.deepEqual(grants, []);
@@ -196,6 +198,8 @@ try {
   );
   const following = await js("return document.querySelector('[data-panel=sources] a[href$=\"/following\"]')?.href");
   assert.equal(following, 'https://x.com/alice/following');
+  const replies = await js("return document.querySelector('.sourceLinks a[href$=\"/with_replies\"]')?.href");
+  assert.equal(replies, 'https://x.com/alice/with_replies');
   await go(following as string);
   await waitFor(() => js("return !!document.querySelector('[data-testid=UserCell]')"), 'X following list');
   // Leave the following page open while checking what the extension collected.
@@ -233,13 +237,21 @@ try {
   }
   assert.equal(saved[0].content, 'Hello\nbackup 🌲');
   await waitFor(() => js(`return !!document.querySelector('[role="group"] [data-social-backup-saved="123"][role="link"]')`), 'saved flower on the verified X post');
+  const thread = '<ul><li>' + replyRow('bob', '456', 'Parent') +
+    replyRow('alice', '1742020000000000000', 'Timeline preview') + '</li></ul>';
+  await js("history.pushState(null,'',arguments[0]);document.body.innerHTML=arguments[1]", replies, thread);
+  await waitFor(() => saved.length === 2, 'verified reply on the Replies tab');
+  assert.equal(saved[1].kind, 1111);
+  assert.equal(saved[1].content, 'Verified reply');
+  assert.ok(saved[1].tags.some(([name, value]) => name === 'i' && value === 'https://x.com/bob/status/456'));
+  await waitFor(() => js(`return !!document.querySelector('[role="group"] [data-social-backup-saved="1742020000000000000"][role="link"]')`), 'saved flower on the reply');
   await go(options);
   await waitFor(
     () =>
       js(
-        "return document.querySelector('#events')?.textContent==='2' && !!document.querySelector('#onlineState')?.textContent.includes('up to date')",
+        "return document.querySelector('#events')?.textContent==='3' && !!document.querySelector('#onlineState')?.textContent.includes('up to date')",
       ),
-    'two archived events and acknowledged delivery',
+    'three archived events and acknowledged delivery',
   );
   await go(new URL('wallet.html', options).href);
   await waitFor(() => js("return Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim()==='Enable wallet')"), 'wallet opens for the signed-in account');
@@ -249,7 +261,7 @@ try {
   }
   console.log(
     browser +
-      ' passed: verified passive signer on an ordinary HTTPS page, read X follows, imported a note, captured one own X post, received relay OK and opened the wallet.',
+      ' passed: verified passive signer on an ordinary HTTPS page, read X follows, imported a note, captured an X post and reply, received relay OK and opened the wallet.',
   );
 } finally {
   socket?.close();

@@ -4,13 +4,21 @@ const profile = /^\/([a-z\d_]{1,15})(?:\/(?:with_replies|media))?\/?$/i;
 const status = /^\/([a-z\d_]{1,15})\/status\/(\d{1,20})\/?$/i;
 const quoted = '[role="link"]:not(a),[data-testid="quoteTweet"]';
 // X omits lang on emoji-only posts, but still preserves their whitespace.
-const currentBody = 'div[dir="auto"][lang],div[dir="auto"].whitespace-pre-wrap';
+const currentBody = 'div[dir="auto"][lang],[dir="auto"].whitespace-pre-wrap';
 const bodySelector = '[data-testid="tweetText"],' + currentBody;
 
 const articleSelector = 'article,[role="article"]';
 const listRow = 'li,[role="listitem"],[data-testid="cellInnerDiv"]';
+const boundarySelector = articleSelector + ',' + listRow;
 const statusLinks = 'a[href*="/status/"]';
+const coverLink = statusLinks + '[aria-hidden="true"]';
 const controls = 'button,[role="button"],[role="group"],nav,menu,script';
+const outsideHeader = bodySelector + ',p,' + controls;
+
+function isByline(link: Element, handle: string) {
+  return link.textContent?.trim().toLowerCase() === '@' + handle &&
+    profileHandle(link.getAttribute('href') ?? '') === handle;
+}
 
 /** A plain timestamp link and a matching @handle must share a header. Never join two rows
  * or infer authorship from the profile being visited. The localized label is only an identity hint. */
@@ -21,8 +29,7 @@ function pairedHeader(link: Element, handle: string, boundary: Element | null) {
     if (el.matches(articleSelector + ',' + listRow + ',main,body,ul,ol,[role="feed"],p') ||
         el.querySelectorAll(statusLinks).length !== 1) break;
     for (const byline of el.querySelectorAll('a[href]')) {
-      if (byline.textContent?.trim().toLowerCase() === '@' + handle &&
-          profileHandle(byline.getAttribute('href') ?? '') === handle) return el;
+      if (isByline(byline, handle)) return el;
     }
   }
 }
@@ -49,7 +56,7 @@ export function postArticles(doc: ParentNode) {
       if (!node.parentElement?.closest(articleSelector)) rows.add(node);
       continue;
     }
-    if (node.closest(articleSelector) || node.closest('p,' + bodySelector + ',' + controls)) continue;
+    if (node.closest(articleSelector) || node.closest(outsideHeader)) continue;
     const post = status.exec(xPath(node.getAttribute('href')));
     if (!post) continue;
     const item = node.closest(listRow);
@@ -67,12 +74,17 @@ export function postArticles(doc: ParentNode) {
   return [...rows];
 }
 
-/** X wraps an entire timeline row in a role=link and uses another one inside it for quotes. */
+/** A Replies list item can hold a whole conversation. Each role=article owns its
+ * presentational article, but never a quoted card or the next row. */
 export function belongsToPost(article: Element, node: Element) {
   if (!article.contains(node)) return false;
-  const inner = node.closest(articleSelector + ',' + listRow);
   const card = node.closest(quoted);
-  return (inner === article || !article.contains(inner)) && (card === article || !article.contains(card));
+  if (card !== article && article.contains(card)) return false;
+  const inner = node.closest(boundarySelector);
+  if (!inner || inner === article || !article.contains(inner)) return true;
+  return article.matches('[role="article"]') && inner.matches('article') &&
+    inner.parentElement?.closest(boundarySelector) === article &&
+    (inner.matches('[role="none"],[role="presentation"]') || !!article.querySelector(':scope > ' + coverLink));
 }
 function own(article: Element, selector: string) {
   return Array.from(article.querySelectorAll(selector)).find(node => belongsToPost(article, node));
@@ -81,22 +93,38 @@ export function articleText(article: Element, header?: Element) {
   return own(article, '[data-testid="tweetText"]') ?? own(article, currentBody) ??
     (header && siblingBody(header, article));
 }
-/** Prefer the marked timestamp. Fall back to a single status link paired with its author's byline. */
+/** Prefer the timestamp. X also overlays the row with an empty permalink.
+ * If the timestamp disappears, require a matching byline outside the body. */
 export function articlePost(article: Element): {
   author: string; id: string; link: Element; time: Element | null; header?: Element;
 } | undefined {
-  let fallback;
+  let cover, fallback, timestamp;
   for (const link of article.querySelectorAll(statusLinks)) {
-    if (!belongsToPost(article, link) || article.contains(link.closest(bodySelector + ',p,' + controls))) continue;
     const match = status.exec(xPath(link.getAttribute('href')));
-    if (!match) continue;
+    if (!match || !belongsToPost(article, link) || article.contains(link.closest(outsideHeader))) continue;
     const time = link.querySelector('time');
     const post = { author: match[1].toLowerCase(), id: match[2], link, time };
-    if (time || link.hasAttribute('data-base-ui-tooltip-trigger')) return post;
+    if (link.matches(coverLink) && !link.textContent?.trim() && !time) {
+      if (cover) return;
+      cover = post;
+      continue;
+    }
+    if (time || link.hasAttribute('data-base-ui-tooltip-trigger')) {
+      if (timestamp && (post.author !== timestamp.author || post.id !== timestamp.id)) return;
+      timestamp = post;
+      continue;
+    }
     const header = pairedHeader(link, post.author, article);
     if (header) fallback = fallback === undefined ? { ...post, header } : null;
   }
-  return fallback ?? undefined;
+  const identified = timestamp ?? fallback;
+  if (!cover) return identified ?? undefined;
+  if (identified) return cover.author === identified.author && cover.id === identified.id ? identified : undefined;
+  if (fallback === null) return;
+  for (const link of article.querySelectorAll('a[href]')) {
+    if (isByline(link, cover.author) && belongsToPost(article, link) &&
+        !article.contains(link.closest(outsideHeader))) return cover;
+  }
 }
 /** Read machine time, never the localized label. The server renders a formatter beside its target link.
  * Client-rendered rows can omit the script. Modern Snowflake IDs still carry the exact creation time. */
@@ -230,7 +258,7 @@ export function capturePosts(doc: Document, url: string, handle?: string): Captu
     if (quote && quote.id !== post.id && !content?.includes(quote.url)) parts.push(quote.url);
     // Nothing readable means X's page changed or the post is still loading. Its permalink stands in, marked
     // truncated, so the background takes the public original's text or leaves the post out.
-    const unreadable = !text && !parts.length;
+    const unreadable = !parts.length;
     if (unreadable) parts.push('https://x.com/' + handle + '/status/' + post.id);
     posts.push({
       id: post.id,

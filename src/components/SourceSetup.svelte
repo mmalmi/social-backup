@@ -101,6 +101,13 @@
             >Open your {account.label} profile</a
           >
         </li>
+        {#if account.id === 'x'}
+          <li>
+            <a href={account.url(clean(usernames.x)) + '/with_replies'} target="_blank" rel="noopener noreferrer"
+              >Open your X replies</a
+            >
+          </li>
+        {/if}
       {/each}
     </ul>
     <button id="finishSetup" onclick={() => (created ? (stage = 'key') : finish())}

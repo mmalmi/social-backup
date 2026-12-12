@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
 import { capturePosts } from '../src/x.ts';
 import { xTemplate, relayList } from '../src/model.ts';
-import { profileHTML, article, currentArticle } from './fixtures.ts';
+import { profileHTML, article, currentArticle, replyRow } from './fixtures.ts';
 function capture(html: string, url = 'https://x.com/alice', handle = 'alice') {
   const win = new Window({
     url,
@@ -323,4 +323,51 @@ test('a profile feed can be recognized from the author, timestamp link and body 
   const posts = capture(feed);
   assert.deepEqual(posts.map(p => [p.author, p.id, p.text]), [['alice', id, 'Post with formatting']]);
   assert.deepEqual(capture(feed, 'https://x.com/home'), []);
+});
+
+const repliesURL = 'https://x.com/Alice/with_replies';
+const replyId = '1742020000000000000';
+test('X Replies separates conversations, decorative articles, embedded quotes and attachments', () => {
+  const quote = '<div role="link">' + article('alice', '40', 'Quoted') + '</div>';
+  const parent = replyRow('bob', '1742010000000000000', 'Parent', quote);
+  const reply = replyRow('Alice', replyId, 'Thanks <img alt="🌲">', '<img src="https://pbs.twimg.com/media/reply.jpg">');
+  const thread = '<ul><li><div>' + parent + reply + replyRow('alice', '1742030000000000000', 'More', quote) + '</div></li></ul>';
+  const posts = capture(thread, repliesURL);
+  assert.deepEqual(posts.map(p => [p.id, p.text]), [
+    [replyId, 'Thanks 🌲\n\nhttps://pbs.twimg.com/media/reply.jpg'],
+    ['1742030000000000000', 'More\n\nhttps://x.com/alice/status/40'],
+  ]);
+  assert.equal(posts[0].replyTo, undefined); // Only the anonymous original can identify the parent.
+  assert.equal(posts[0].hasQuoteCard, undefined);
+  assert.equal(posts[1].hasQuoteCard, true);
+  assert.deepEqual(capture(thread, 'https://x.com/bob/with_replies'), []);
+  assert.deepEqual(capture(parent, repliesURL), []);
+});
+
+test('X reply identity survives changed wrappers, missing tooltip markers and a missing timestamp', () => {
+  const row = replyRow('alice', replyId, 'Hello').replace(' data-base-ui-tooltip-trigger', '');
+  const noTime = row.replace(/<span>.*?<\/span>/, '');
+  for (const variant of [
+    row, row.replace('role="none"', 'role="presentation"'), row.replace('role="none"', ''),
+    row.replace('role="none"', '').replace('<a href=', '<i></i><a href='),
+    row.replace(/<a [^>]+aria-hidden="true"><\/a>/, ''),
+    row.replace('<div dir="auto"', '<span dir="auto"').replace('Hello</div>', 'Hello</span>'),
+    row.replace('role="article"', ''), noTime,
+    noTime.replace('<article role="none">', '<section>').replace('</article>', '</section>'),
+  ]) {
+    const [post] = capture(variant, repliesURL);
+    assert.deepEqual([post?.id, post?.text], [replyId, 'Hello']);
+  }
+  assert.deepEqual(capture(noTime.replace('/alice">@alice', '/bob">@bob'), repliesURL), []);
+  assert.deepEqual(capture(noTime.replace('/alice">@alice', '/bob">@bob').replace('Hello', '<a href="/alice">@alice</a>'), repliesURL), []);
+  assert.deepEqual(capture(noTime.replace('/alice/status/', 'https://example.com/alice/status/'), repliesURL), []);
+  assert.deepEqual(capture(row.replace('/alice/status/', '/bob/status/'), repliesURL), []);
+  assert.equal(capture(row.replace('<article', '<i data-testid="icon-lock"></i><article'), repliesURL)[0]?.visibility, 'private');
+});
+
+test('an empty X reply body during loading cannot invalidate the capture batch', () => {
+  const [loading] = capture(replyRow('alice', replyId, ' '), repliesURL);
+  assert.equal(loading?.truncated, true);
+  assert.equal(loading?.text, 'https://x.com/alice/status/' + replyId);
+  assert.doesNotThrow(() => xTemplate(loading, 'alice'));
 });

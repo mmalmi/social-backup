@@ -19,6 +19,9 @@ export async function startBrowserFixture() {
     tls = httpsServer({ key: await readFile(key), cert: await readFile(cert) }, (req, res) => {
       const body = req.headers.host === 'ordinary.example' ? '<main>Ordinary page</main><iframe srcdoc="<p>Embedded page</p>"></iframe>' :
         req.url === '/alice/status/123' ? publicTweetHTML('alice', '123', 'Hello\nbackup 🌲', 1704164645) :
+        req.url === '/alice/status/1742020000000000000' ? publicTweetHTML('alice', '1742020000000000000', 'Verified reply', 1704171520, [], {
+          reply_to_results: { rest_id: '456' }, reply_to_user_results: { result: { core: { screen_name: 'Bob' } } },
+        }) :
         req.url === '/alice' ? profileHTML :
         req.url === '/alice/following' ? '<main data-testid="primaryColumn"><div data-testid="UserCell"><a href="/bob">Bob</a></div></main>' : undefined;
       res.writeHead(body ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' });

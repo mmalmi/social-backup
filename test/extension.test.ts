@@ -1475,6 +1475,7 @@ test('Welcome creates a recoverable profile, logs out, isolates accounts and del
   assert.equal((await success('status')).xLink, undefined);
   id('nostrNext').click();
   await until(() => !!page.document.getElementById('finishSetup'));
+  assert.equal(setup.querySelector('a[href$="/with_replies"]')?.getAttribute('href'), 'https://x.com/example/with_replies');
   const latestProfile = async () => {
     const d = await openArchive((await success('status')).conf.archiveName);
     try {
@@ -1848,6 +1849,8 @@ test('sources save switches at once but keep a typed username unsaved until Save
     assert.equal(leaveBlocked(), false);
     type('@Alice');
     await until(() => page.document.querySelector('.unsaved')?.textContent === 'Unsaved changes');
+    const replies = () => page.document.querySelector('.sourceLinks a[href$="/with_replies"]');
+    assert.equal(replies(), null);
     assert.equal(leaveBlocked(), true);
     // A switch saves right away but never sends the unsaved username.
     id('instagramCapture').click();
@@ -1858,6 +1861,7 @@ test('sources save switches at once but keep a typed username unsaved until Save
     id('handleSave').click();
     await until(async () => (await conf()).handle === 'alice');
     await until(() => !page.document.querySelector('.unsaved'));
+    await until(() => replies()?.getAttribute('href') === 'https://x.com/alice/with_replies');
     assert.equal(page.document.getElementById('handleSave'), null);
     assert.equal(leaveBlocked(), false);
     // A rejected username stays in the field, marked unsaved, and the stored one is kept.
@@ -1868,6 +1872,7 @@ test('sources save switches at once but keep a typed username unsaved until Save
     assert.equal((await conf()).handle, 'alice');
     assert.equal(id('handle').value, 'not valid!');
     assert.ok(page.document.querySelector('.unsaved'));
+    assert.equal(replies(), null);
   } finally {
     await idle();
     await success('logout', { pubkey: owner });

@@ -627,11 +627,44 @@ ul:empty {
   list-style: none;
   padding: 0;
 }
+.sourceHeader,
+.sourceLinks {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.sourceHeader {
+  justify-content: space-between;
+}
+.sourceHeader h3 {
+  display: flex;
+  margin: 0;
+}
+.sourceLinks a {
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding-block: 4px;
+  text-decoration: none;
+}
+.sourceLinks a:hover {
+  text-decoration: underline;
+}
+.source {
+  container-type: inline-size;
+}
 .source .stats {
-  gap: 10px 28px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
   margin: 18px 0 0;
   padding-top: 14px;
   border-top: 1px solid var(--line);
+}
+@container (width < 30rem) {
+  .source .stats {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }
 .source .stats strong {
   font-size: 1.3rem;
@@ -656,8 +689,10 @@ ul:empty {
 .usernameNote {
   display: flex;
   align-items: center;
-  height: 1.7rem;
   font-size: 0.82rem;
+}
+.usernameNote:has(> *) {
+  margin-top: 6px;
 }
 .usernameNote .suggestion {
   max-width: 100%;

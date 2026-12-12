@@ -18,6 +18,18 @@ export function currentArticle(author: string, id: string, body: string, extra =
     <div dir="auto" lang="en">${body}</div>${extra}
     <div role="group"><div data-engagement-action="like"><button>Like</button></div></div></article></div>`;
 }
+// On X's Replies tab a single list item can contain several posts, each with a
+// full-row link and a second permalink in the byline. Quoted cards nest again.
+export function replyRow(author: string, id: string, body: string, extra = '') {
+  const href = '/' + author + '/status/' + id;
+  return `<div role="article"><a href="${href}" tabindex="-1" aria-hidden="true"></a>
+    <article role="none"><div><div>
+      <div><a href="/${author}">@${author}</a><span><a href="${href}" data-base-ui-tooltip-trigger>Dec 4</a></span></div>
+      <div dir="auto" class="whitespace-pre-wrap">${body}</div>${extra}
+      <div role="group"><div data-engagement-action="reply"><button>Reply</button></div>
+        <a href="${href}/analytics">42</a></div>
+    </div></div></article></div>`;
+}
 export const profileHTML =
   '<a data-testid="AppTabBar_Profile_Link" href="/viewer">Profile</a>' +
   article('alice', '123', 'Hello<br>backup <img alt="🌲">') +

@@ -5,6 +5,7 @@
   import XStats from './XStats.svelte';
   import XOnNostr from './XOnNostr.svelte';
   import Tips from './Tips.svelte';
+  import BrandLogo from './BrandLogo.svelte';
 
   // Switches save as they change. A username saves only when the user chooses Save or presses
   // Enter, because a partial username would back up someone else's profile.
@@ -170,8 +171,8 @@
 
 <h2>Sources</h2>
 <p class="hint">
-  When you save a username with backup on, you allow Social Backup to sign public posts from that profile with your
-  Nostr key and send them to your relays. Private and unverified posts stay on this device.
+  Saving a username with backup on lets Social Backup sign public posts with your Nostr key and send them to your
+  relays as you browse that profile. Private and unverified posts stay on this device.
 </p>
 <p id="sourcesReadOnly" class="hint" hidden={!locked}>Read-only mode. Sign in with your secret key to turn on backup.</p>
 <label class="check"
@@ -184,11 +185,19 @@
 >
 
 <section class="source" aria-labelledby="xTitle">
-  <h3 id="xTitle">X</h3>
+  <div class="sourceHeader">
+    <h3 id="xTitle" aria-label="X"><BrandLogo network="x" /></h3>
+    {#if saved.x && !dirty('x') && saving !== 'x'}
+      <div class="sourceLinks">
+        <a href={'https://x.com/' + saved.x} target="_blank" rel="noopener noreferrer">Open posts <span aria-hidden="true">↗</span></a>
+        <a href={'https://x.com/' + saved.x + '/with_replies'} target="_blank" rel="noopener noreferrer">Open replies <span aria-hidden="true">↗</span></a>
+      </div>
+    {/if}
+  </div>
   {@render username('x', 'Username', '@yourname')}
   <label class="check"
     ><input type="checkbox" id="capture" bind:checked={capture.x} onchange={toggle} disabled={locked} /> Back up my X posts
-    as I browse</label
+    and replies</label
   >
   <XStats x={view?.x} localX={view?.localX} />
   <XOnNostr {view} />
@@ -197,7 +206,7 @@
 {#each networks as network (network.id)}
   {@const counts = view?.social?.[network.id]}
   <section class="source" aria-labelledby={network.id + 'Title'}>
-    <h3 id={network.id + 'Title'}>{network.label}</h3>
+    <h3 class="accountLabel" id={network.id + 'Title'}><BrandLogo network={network.id} />{network.label}</h3>
     {@render username(network.id, network.field, network.placeholder)}
     <label class="check"
       ><input
@@ -206,7 +215,7 @@
         bind:checked={capture[network.id]}
         onchange={toggle}
         disabled={locked}
-      /> Back up my {network.label} posts as I browse</label
+      /> Back up my {network.label} posts</label
     >
     <p id={network.id + 'Count'} class="sourceCount">
       {counts?.saved

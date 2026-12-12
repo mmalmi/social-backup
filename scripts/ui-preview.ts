@@ -98,7 +98,7 @@ const server = createServer(async (req, res) => {
           ? 'text/javascript'
           : file.endsWith('.css')
             ? 'text/css'
-            : 'image/svg+xml',
+            : file.endsWith('.png') ? 'image/png' : 'image/svg+xml',
     );
     res.end(data);
   } catch {
