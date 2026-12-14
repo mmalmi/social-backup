@@ -39,6 +39,23 @@ export async function revokeWebsite(owner: string, origin: string) {
       await api.storage.session.remove(name);
 }
 
+function siteOrigin(value: string) {
+  if (typeof value !== 'string' || !URL.canParse(value)) throw Error('Invalid website address.');
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.origin !== value || url.username || url.password)
+    throw Error('Invalid website address.');
+  return url.origin;
+}
+
+export async function allowWebsite(owner: string, origin: string) {
+  const site = siteOrigin(origin);
+  await savePermission(owner, site, 'site', true);
+  revision++;
+  for (const request of requests.values())
+    if (request.pubkey === owner && request.origin === site)
+      request.finish(Error('Website permission changed. Ask the site to try again.'));
+}
+
 export function template(value: unknown): EventTemplate {
   const input = value as Partial<EventTemplate> | null;
   if (

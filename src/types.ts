@@ -296,6 +296,7 @@ export interface Payloads extends WalletRPC {
   xProfile: { handle: string };
   exportPrivateKey: {};
   listPermissions: {};
+  allowSite: { origin: string };
   forgetPermissions: { origin: string };
   logout: { pubkey: string };
   deleteAccount: { pubkey: string; confirmed: boolean };

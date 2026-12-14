@@ -77,7 +77,7 @@ import { withCopiedImages, expiringImage } from './profile-images.ts';
 import { facebookViewer, instagramViewer, xProfileLink } from './signed-in.ts';
 import { queueIndexPointer, deliverIndexPointer } from './index-pointer.ts';
 import { accountRecord, writeAccountRecords } from './account-storage.ts';
-import { revokeSession, revokeWebsite, handleSignerRequest, approval } from './signer.ts';
+import { allowWebsite, revokeSession, revokeWebsite, handleSignerRequest, approval } from './signer.ts';
 
 import { savedKey as sessionKey, saveKey, permissions } from './signer-storage.ts';
 import { writeQueue } from './write-queue.ts';
@@ -1300,7 +1300,7 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
   const page = sender.url?.split('#')[0];
   const accountPage = page === api.runtime.getURL('archive.html');
   const trustedPage = accountPage || (page === api.runtime.getURL('popup.html') &&
-    ['status', 'nostrCard', 'followOnNostr'].includes(msg.type));
+    ['status', 'nostrCard', 'followOnNostr', 'listPermissions', 'allowSite', 'forgetPermissions'].includes(msg.type));
   if (changing && msg.type !== 'status' && msg.type !== 'captureConfig')
     throw Error('The active profile is changing. Try again.');
   if (msg.account !== undefined && msg.account !== conf.pubkey)
@@ -1926,11 +1926,26 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
         return;
       }
       case 'listPermissions':
-      case 'forgetPermissions':
-        if (page !== api.runtime.getURL('archive.html') || msg.account !== conf.pubkey)
+      case 'allowSite':
+      case 'forgetPermissions': {
+        const popupPage = page === api.runtime.getURL('popup.html');
+        if ((!accountPage && !popupPage) || msg.account !== conf.pubkey)
           throw Error('Open Keys & access to manage website permissions.');
         if (msg.type === 'listPermissions') return permissions(conf.pubkey);
-        return write(() => revokeWebsite(conf.pubkey, msg.origin));
+        if (msg.type === 'allowSite') {
+          return write(async () => {
+            const latest = await settings();
+            const key = await sessionKey();
+            if (latest.pubkey !== conf.pubkey) throw Error('The active profile changed.');
+            if (!key || getPublicKey(unhex(key)) !== conf.pubkey) throw Error('Unlock your profile first.');
+            await allowWebsite(conf.pubkey, msg.origin);
+          });
+        }
+        return write(async () => {
+          if ((await settings()).pubkey !== conf.pubkey) throw Error('The active profile changed.');
+          await revokeWebsite(conf.pubkey, msg.origin);
+        });
+      }
       case 'exportPrivateKey': {
         if (page !== api.runtime.getURL('archive.html') || msg.account !== conf.pubkey)
           throw Error('Open Keys & access to copy your secret key.');

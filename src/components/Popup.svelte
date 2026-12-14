@@ -4,6 +4,7 @@
   import { api, notice, send } from '../ui.ts';
   import { captureNetwork } from '../social.ts';
   import { siteName, siteState, type TabReport } from '../site-status.ts';
+  import { summarizeSitePermissions, type SitePermissionSummary } from '../signer-storage.ts';
   import ProfileCard from './Profile.svelte';
   import NostrCardView from './NostrCard.svelte';
   import { profileHandle } from '../x.ts';
@@ -15,6 +16,15 @@
   let card = $state<NostrCard | null>(null);
   let looked = false;
   let balance = $state<number>();
+  interface SiteAccess {
+    origin: string;
+    host: string;
+    summary: SitePermissionSummary;
+    hasRules: boolean;
+    hasSessionLogin: boolean;
+  }
+  let siteAccess = $state<SiteAccess>();
+  let updatingSite = $state(false);
   const walletOwner = $derived(status?.unlocked && status.conf.walletEnabled ? status.conf.pubkey : undefined);
   $effect(() => {
     const account = walletOwner;
@@ -39,11 +49,48 @@
     site = here;
     reported = saved?.site === here ? saved : undefined;
     status = next;
+    const tabUrl = !here && tab?.url && URL.canParse(tab.url) ? new URL(tab.url) : undefined;
+    const tabOrigin = tabUrl?.protocol === 'https:' ? tabUrl.origin : undefined;
+    if (tabOrigin) {
+      const grantKey = `grant-${tab?.id ?? -1}` as const;
+      const [grants, allRules] = await Promise.all([
+        next.unlocked ? api.storage.session.get(grantKey) : Promise.resolve({} as Record<string, undefined>),
+        send('listPermissions', { account: next.conf.pubkey }).catch(() => []),
+      ]);
+      const grant = grants[grantKey];
+      const rules = allRules.filter((rule) => rule.origin === tabOrigin);
+      const activeGrant = next.unlocked && grant?.origin === tabOrigin;
+      siteAccess = activeGrant || rules.length
+        ? {
+            origin: tabOrigin,
+            host: tabUrl!.host,
+            summary: summarizeSitePermissions(rules),
+            hasRules: rules.length > 0,
+            hasSessionLogin: activeGrant && grant?.loginPubkey === next.conf.pubkey,
+          }
+        : undefined;
+    } else {
+      siteAccess = undefined;
+    }
     // Once per opening: the Nostr profile of the X account in this tab, when it has a verified link.
     const handle = site === 'x' ? profileHandle(tab?.url) : undefined;
     if (!looked && handle && handle !== next.conf.handle) {
       looked = true;
       send('nostrCard', { handle }).then((found) => (card = found), () => {});
+    }
+  }
+
+  async function updateCurrentSite(action: 'allowSite' | 'forgetPermissions') {
+    if (!status?.conf.pubkey || !siteAccess || updatingSite) return;
+    updatingSite = true;
+    try {
+      await send(action, { account: status.conf.pubkey, origin: siteAccess.origin });
+      await refresh();
+      notice(action === 'allowSite' ? 'Always allowing ' + siteAccess.host + '.' : 'Permissions revoked.');
+    } catch (e) {
+      notice((e as Error).message);
+    } finally {
+      updatingSite = false;
     }
   }
 
@@ -86,6 +133,26 @@
     <a class="walletBalance" href="wallet.html" target="_blank" rel="noopener" title="Open Cashu wallet">Wallet balance · {count(balance, 'sat', 'sats')}</a>
   {/if}
   <button id="open" onclick={openBackup}>Open backup</button>
+  {#if siteAccess}
+    <div id="siteAccess" class="siteAccess">
+      <div class="siteAccessMeta">
+        <strong>{siteAccess.host}</strong>
+        <span>
+          {#if siteAccess.summary.allAllowed}Always allowed{:else if siteAccess.summary.allDeclined}Always declined{:else if siteAccess.hasRules}Custom access{:else}Ask before signing{/if}
+        </span>
+      </div>
+      <div class="actions">
+        {#if status?.unlocked && !siteAccess.summary.allAllowed}
+          <button id="allowCurrentSite" class="secondary" disabled={updatingSite}
+            onclick={() => updateCurrentSite('allowSite')}>Always allow</button>
+        {/if}
+        {#if siteAccess.hasRules || siteAccess.hasSessionLogin}
+          <button id="revokeCurrentSite" class="secondary" disabled={updatingSite}
+            onclick={() => updateCurrentSite('forgetPermissions')}>Revoke</button>
+        {/if}
+      </div>
+    </div>
+  {/if}
   {#if status?.conf.handle && !status.xLink}
     <div class="linkAccount">
       <a class="button primary" href="archive.html#sources" target="_blank" rel="noopener">Link your X account to Nostr</a>

@@ -3,6 +3,7 @@
   import { paymentConsent } from '../tip-consent.ts';
   import { receivingAddress } from '../receiving-address.ts';
   import { secretKey } from '../model.ts';
+  import { summarizeSitePermissions } from '../signer-storage.ts';
   import { notice, send } from '../ui.ts';
   import { app, page } from './page.svelte.ts';
 
@@ -47,13 +48,13 @@
   });
 
   const sites = $derived.by(() => {
-    const grouped = new Map<string, { allowed: string[]; declined: string[] }>();
+    const grouped = new Map<string, Rule[]>();
     for (const rule of rules) {
-      const site = grouped.get(rule.origin) ?? { allowed: [], declined: [] };
-      (rule.allow ? site.allowed : site.declined).push(rule.label);
-      grouped.set(rule.origin, site);
+      const list = grouped.get(rule.origin) ?? [];
+      list.push(rule);
+      grouped.set(rule.origin, list);
     }
-    return grouped;
+    return new Map([...grouped].map(([origin, list]) => [origin, summarizeSitePermissions(list)]));
   });
 
   async function copy(text: string, message: string) {
@@ -225,18 +226,38 @@
       <li>
         <div class="permissionSite">{origin}</div>
         <div class="permissionDetails">
-          {#if site.allowed.length}<p><strong>Allowed</strong> {site.allowed.join(', ')}</p>{/if}
-          {#if site.declined.length}<p><strong>Declined</strong> {site.declined.join(', ')}</p>{/if}
+          {#if site.allAllowed}
+            <p><strong>Allowed</strong> all requests</p>
+          {:else if site.allDeclined}
+            <p><strong>Declined</strong> all requests</p>
+          {:else}
+            {#if site.allowed.length}<p><strong>Allowed</strong> {site.allowed.join(', ')}</p>{/if}
+            {#if site.declined.length}<p><strong>Declined</strong> {site.declined.join(', ')}</p>{/if}
+          {/if}
         </div>
-        <button
-          class="secondary"
-          aria-label={'Revoke permissions for ' + origin}
-          onclick={() =>
-            run(async () => {
-              await send('forgetPermissions', { account: pubkey, origin });
-              await app.refresh();
-            })}>Revoke</button
-        >
+        <div class="actions permissionActions">
+          {#if unlocked && !site.allAllowed}
+            <button
+              class="secondary"
+              aria-label={'Always allow all requests for ' + origin}
+              onclick={() =>
+                run(async () => {
+                  await send('allowSite', { account: pubkey, origin });
+                  await app.refresh();
+                  notice('Always allowing ' + origin + '.');
+                })}>Allow all</button
+            >
+          {/if}
+          <button
+            class="secondary"
+            aria-label={'Revoke permissions for ' + origin}
+            onclick={() =>
+              run(async () => {
+                await send('forgetPermissions', { account: pubkey, origin });
+                await app.refresh();
+              })}>Revoke</button
+          >
+        </div>
       </li>
     {/each}
   </ul>

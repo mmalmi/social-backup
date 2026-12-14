@@ -54,36 +54,40 @@
   <p id="httpRequest"><strong>{request.http.method}</strong> <bdi>{request.http.url}</bdi></p>
 {/if}
 <p id="postPreview" hidden={!isPost}>{isPost ? event?.content : ''}</p>
-<details id="requestDetails" hidden={!event} open={!!event}>
+<details id="requestDetails" hidden={!event} open={!!event && !isPost}>
   <summary>Request details{event ? ' · ' + permissionLabel(event.kind) : ''}</summary>
   <pre id="event">{details}</pre>
 </details>
-{#snippet rule(scope: ApprovalScope, label: string)}
-  <div class="permissionChoice" role="group" aria-label={label} aria-describedby={scope === 'site' ? 'siteScopeHint' : undefined}>
-    <span>{label}</span>
-    <button class="secondary" aria-label={'Always decline ' + label.toLowerCase()} disabled={deciding}
-      onclick={() => decide(false, scope)}>Decline</button>
-    <button class="secondary" aria-label={'Always allow ' + label.toLowerCase()} disabled={deciding}
-      onclick={() => decide(true, scope)}>Allow</button>
-  </div>
-{/snippet}
 {#if request}
   <div class="actions">
     <button id="deny" class="secondary" disabled={deciding} onclick={() => decide(false, 'once')}>Decline</button>
     <button id="allow" disabled={deciding} onclick={() => decide(true, 'once')}>Allow once</button>
-  </div>
-{/if}
-{#if request && !request.http?.requireOnce}
-  <section aria-labelledby="rememberTitle" class="rememberChoices">
-    <h2 id="rememberTitle">Remember for this site</h2>
-    {#if event}
-      {@const kind = permissionLabel(event.kind)}
-      {@render rule('kind', kind.charAt(0).toUpperCase() + kind.slice(1))}
-      {@render rule('signing', 'All signatures')}
-    {:else}
-      {@render rule('kind', 'Logins')}
+    {#if !request.http?.requireOnce}
+      <button id="allowSite" class="siteAllow" aria-describedby="siteScopeHint" disabled={deciding}
+        onclick={() => decide(true, 'site')}>Always allow this site</button>
     {/if}
-    {@render rule('site', 'All operations')}
-    <p class="hint" id="siteScopeHint">“All operations” includes login, profile changes and deletions. It replaces this site’s earlier choices. HTTP requests require fresh approval except for GET and HEAD requests to this site.</p>
-  </section>
+  </div>
+  {#if request.http?.requireOnce}
+    <p class="hint" id="httpOnceHint">Cross-site and write HTTP requests require individual approval.</p>
+  {:else}
+    {@const kind = event ? permissionLabel(event.kind) : 'logins'}
+    <p class="hint" id="siteScopeHint">“Always allow this site” approves login and all signatures for {request.origin}, including profile changes and deletions. Cross-site and write HTTP requests still ask.</p>
+    <details class="moreChoices">
+      <summary>More choices for this site</summary>
+      <div class="rememberChoices">
+        <div class="permissionChoice" role="group" aria-label={'Only ' + kind}>
+          <span>Only {kind}</span>
+          <button class="secondary" aria-label={'Always decline ' + kind} disabled={deciding}
+            onclick={() => decide(false, 'kind')}>Always decline</button>
+          <button class="secondary" aria-label={'Always allow ' + kind} disabled={deciding}
+            onclick={() => decide(true, 'kind')}>Always allow</button>
+        </div>
+        <div class="permissionChoice" role="group" aria-label="All requests from this site">
+          <span>All requests from this site</span>
+          <button class="secondary" aria-label="Always decline all requests from this site" disabled={deciding}
+            onclick={() => decide(false, 'site')}>Always decline</button>
+        </div>
+      </div>
+    </details>
+  {/if}
 {/if}

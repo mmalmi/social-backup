@@ -864,10 +864,12 @@ test('the extension injects window.nostr and the page signs a login event throug
   const loginRequest = site.eval('window.nostr.getPublicKey()');
   await until(() => !!winURL);
   const loginReview = await extensionPage(t, 'approve', undefined, approvalScreen().url);
-  const trustSite = 'button[aria-label="Always allow all operations"]';
+  const trustSite = '#allowSite';
   await until(() => !!loginReview.document.querySelector(trustSite));
   assert.equal(loginReview.document.querySelector('select'), null);
+  assert.equal(loginReview.document.querySelector(trustSite)!.textContent, 'Always allow this site');
   assert.ok(loginReview.document.querySelector('button[aria-label="Always allow logins"]'));
+  assert.ok(loginReview.document.querySelector('button[aria-label="Always decline all requests from this site"]'));
   loginReview.document.querySelector<HTMLButtonElement>(trustSite)!.click();
   assert.equal(await loginRequest, pubkey);
   const login = {
@@ -891,6 +893,7 @@ test('the extension injects window.nostr and the page signs a login event throug
   assert.deepEqual(JSON.parse(pageElements(review)('event').textContent), login);
   assert.equal(review.document.querySelector('select'), null);
   assert.equal(pageElements(review)('allow').textContent, 'Allow once');
+  assert.equal(review.document.querySelector('#allowSite'), null);
   assert.equal(review.document.querySelector('.rememberChoices'), null);
   const prompt = approvalScreen();
   assert.equal((await call('approval', { id: prompt.url.split('#')[1], decision: true, scope: 'kind' }, prompt)).ok, false);
@@ -1050,6 +1053,89 @@ test('extension reload re-attaches the signer bridge on open HTTPS tabs without 
     /The active profile is changing\. Try again\./,
   );
   await success('forgetPermissions', { account: pubkey, origin });
+});
+test('site-wide allow works from signing prompts, Keys & access, and the toolbar popup with strict origin checks', async (t) => {
+  const origin = 'https://app.example';
+  const tab = { id: 55, url: origin + '/feed' };
+  const sender = { id: extensionId, tab, url: tab.url, frameId: 0 };
+  const token = crypto.randomUUID();
+  t.mock.method(api.tabs, 'get', async () => tab);
+  t.mock.method(api.tabs, 'query', async () => [tab]);
+  await success('login', { key: nsecEncode(key) });
+  await api.storage.session.clear();
+
+  // Security checks: only archive.html and popup.html can grant site-wide allow, only for https origins, and only when unlocked.
+  assert.equal((await call('allowSite', { account: pubkey, origin }, sender)).ok, false);
+  for (const bad of ['http://app.example', 'https://app.example/feed', 'https://user@app.example', 'not-a-url'])
+    assert.equal((await call('allowSite', { account: pubkey, origin: bad }, ui)).ok, false);
+
+  // Ordinary HTTPS tabs with no Nostr bridge activity or saved rules stay uncluttered in the popup.
+  const quietPopup = await extensionPage(t, 'popup');
+  await until(() => !pageElements(quietPopup)('backupActions').hidden);
+  assert.equal(quietPopup.document.querySelector('#siteAccess'), null);
+
+  // Once the site interacts with the signer, clicking Always allow in the popup trusts the site for login and signing.
+  await api.storage.session.set({ 'grant-55': { token, origin } });
+  const activePopup = await extensionPage(t, 'popup');
+  await until(() => !!activePopup.document.querySelector('#allowCurrentSite'));
+  assert.ok(activePopup.document.querySelector('#siteAccess')!.textContent.includes('app.example'));
+  assert.ok(activePopup.document.querySelector('#siteAccess')!.textContent.includes('Ask before signing'));
+  activePopup.document.querySelector<HTMLButtonElement>('#allowCurrentSite')!.click();
+  await until(() => activePopup.document.querySelector('#siteAccess')!.textContent.includes('Always allowed'));
+  assert.equal(activePopup.document.querySelector('#allowCurrentSite'), null);
+  assert.ok(activePopup.document.querySelector('#revokeCurrentSite'));
+
+  // Subsequent getPublicKey and signEvent succeed without opening an approval prompt.
+  winURL = undefined;
+  assert.equal(await success('nip07', { token, method: 'getPublicKey' }, sender), pubkey);
+  const signedRes = await call('nip07', {
+    token,
+    method: 'signEvent',
+    event: { kind: 1018, created_at: Math.floor(Date.now() / 1000), tags: [], content: '' },
+  }, sender);
+  assert.ok(signedRes.ok && typeof signedRes.value === 'object' && verifyEvent(signedRes.value));
+  assert.equal(winURL, undefined);
+
+  // Revoking from the popup removes the permissions.
+  activePopup.document.querySelector<HTMLButtonElement>('#revokeCurrentSite')!.click();
+  await until(async () => (await success('listPermissions', { account: pubkey })).length === 0);
+
+  // A signing approval prompt offers one-click "Always allow this site" alongside "Only <kind>" in More choices.
+  await api.storage.session.set({ 'grant-55': { token, origin } });
+  winURL = undefined;
+  const voteReq = call('nip07', {
+    token,
+    method: 'signEvent',
+    event: { kind: 1018, created_at: Math.floor(Date.now() / 1000), tags: [], content: '' },
+  }, sender);
+  await until(() => !!winURL);
+  const signReview = await extensionPage(t, 'approve', undefined, approvalScreen().url);
+  await until(() => !!signReview.document.querySelector('#allowSite'));
+  assert.equal(signReview.document.querySelector('#allowSite')!.textContent, 'Always allow this site');
+  assert.ok(signReview.document.querySelector('button[aria-label="Always allow poll votes"]'));
+  assert.ok(signReview.document.querySelector('button[aria-label="Always decline all requests from this site"]'));
+  signReview.document.querySelector<HTMLButtonElement>('#allowSite')!.click();
+  const voteSigned = await voteReq;
+  assert.ok(voteSigned.ok && typeof voteSigned.value === 'object' && verifyEvent(voteSigned.value));
+  assert.equal(await permissionDecision(pubkey, origin, 1), true);
+
+  // Keys & access summarizes site-wide rules as "Allowed all requests" and lets partial rules upgrade via "Allow all".
+  await success('forgetPermissions', { account: pubkey, origin });
+  await savePermission(pubkey, origin, 1, true);
+  const page = await archivePage(t, undefined);
+  await until(() => !pageElements(page)('workspace').hidden);
+  page.document.querySelector<HTMLButtonElement>('a[href="#account"]')!.click();
+  await until(() => !!page.document.querySelector('button[aria-label="Always allow all requests for ' + origin + '"]'));
+  assert.ok(page.document.querySelector('#permissionList')!.textContent.includes('Allowed posts'));
+  page.document.querySelector<HTMLButtonElement>('button[aria-label="Always allow all requests for ' + origin + '"]')!.click();
+  await until(() => page.document.querySelector('#permissionList')!.textContent.includes('Allowed all requests'));
+  assert.equal(page.document.querySelector('button[aria-label="Always allow all requests for ' + origin + '"]'), null);
+
+  // Locked profiles cannot call allowSite.
+  await success('lock');
+  assert.equal((await call('allowSite', { account: pubkey, origin }, ui)).ok, false);
+  await success('forgetPermissions', { account: pubkey, origin });
+  await success('login', { key: nsecEncode(key) });
 });
 function installPageStorage(page: Window) {
   for (const [name, value] of Object.entries({

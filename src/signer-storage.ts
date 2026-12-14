@@ -71,6 +71,34 @@ export async function permissions(owner: string) {
   } finally { db.close(); }
 }
 
+export interface SitePermissionSummary {
+  allAllowed: boolean;
+  allDeclined: boolean;
+  allowed: string[];
+  declined: string[];
+}
+
+export function summarizeSitePermissions(
+  rules: { kind: number; allow: boolean; label: string }[],
+): SitePermissionSummary {
+  const allowedKinds = new Set<number>();
+  const declinedKinds = new Set<number>();
+  const allowed: string[] = [];
+  const declined: string[] = [];
+  for (const rule of rules) {
+    if (rule.allow) {
+      allowedKinds.add(rule.kind);
+      allowed.push(rule.label);
+    } else {
+      declinedKinds.add(rule.kind);
+      declined.push(rule.label);
+    }
+  }
+  const allAllowed = allowedKinds.has(LOGIN) && allowedKinds.has(ALL_SIGNING) && !declined.length;
+  const allDeclined = declinedKinds.has(LOGIN) && declinedKinds.has(ALL_SIGNING) && !allowed.length;
+  return { allAllowed, allDeclined, allowed, declined };
+}
+
 export async function forgetPermissions(owner: string, origin?: string) {
   const db = await open();
   try {
