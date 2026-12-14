@@ -20,11 +20,11 @@ importers:
         specifier: 5.0.0-rc.4
         version: 5.0.0-rc.4
       '@cashu/coco-core':
-        specifier: 2.0.0
-        version: 2.0.0(typescript@5.9.3)
+        specifier: 2.0.1
+        version: 2.0.1(typescript@5.9.3)
       '@cashu/coco-indexeddb':
-        specifier: 2.0.0
-        version: 2.0.0(@cashu/cashu-ts@5.0.0-rc.4)(@cashu/coco-core@2.0.0(typescript@5.9.3))(typescript@5.9.3)
+        specifier: 2.0.1
+        version: 2.0.1(@cashu/cashu-ts@5.0.0-rc.4)(@cashu/coco-core@2.0.1(typescript@5.9.3))(typescript@5.9.3)
       '@hashtree/core':
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
         version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
@@ -112,16 +112,16 @@ packages:
     engines: {node: '>=22.4.0'}
     deprecated: 'Superseded by a newer release candidate: upgrade with: npm i @cashu/cashu-ts@next'
 
-  '@cashu/coco-core@2.0.0':
-    resolution: {integrity: sha512-pUdY+kygjD0biXz+JsezRt7Hej0JcJteFaX9mBt7mPyhLjRZvwV5XSYkDrzOi4IY22286T44yEiml3wjKTC1Mw==}
+  '@cashu/coco-core@2.0.1':
+    resolution: {integrity: sha512-/mq0mLwRkO/WwdKG2hGYaTP1Z4JjbXQVv3671GcEwKX72uDh0eTQ8heS5pDUeQrWKFciaIIIfrr1W8NkRawFnA==}
     peerDependencies:
       typescript: ^5
 
-  '@cashu/coco-indexeddb@2.0.0':
-    resolution: {integrity: sha512-yJnV7OT0AjP2Q51Cn/NEx+SNlnbiWXKc1kLx92AMh6uqQYGVbcF3kfdu42t36rCNMPVROirEr9njr3WSrHqeuw==}
+  '@cashu/coco-indexeddb@2.0.1':
+    resolution: {integrity: sha512-DLIm8J/7vnd8r2OFKWYOKWRSzMOPvg4qHVX2UV/Ox9LFAzGdr3So/vmg/z4K7yxtU7c+h/vFUwO5eGovc8yNTA==}
     peerDependencies:
       '@cashu/cashu-ts': 5.0.0-rc.4
-      '@cashu/coco-core': 2.0.0
+      '@cashu/coco-core': 2.0.1
       typescript: ^5
 
   '@esbuild/aix-ppc64@0.28.1':
@@ -285,7 +285,7 @@ packages:
     version: 0.2.6
 
   '@hashtree/collection@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz':
-    resolution: {integrity: sha512-mrMmBT8kubM0NnYQm8ecobsEDS0eHZWW+ALnn9vvJYkIW1uf9eRu4ijNokiVwhg1tOSf4AMk0w+97y9pLM/UwA==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz}
+    resolution: {tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz}
     version: 0.2.15
 
   '@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz':
@@ -297,7 +297,7 @@ packages:
     version: 0.1.18
 
   '@hashtree/index@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz':
-    resolution: {integrity: sha512-+Pf/5tEuPKnhIy+TxkN2TXAemwggTmsaXb3VTLRg3VzDsuROTEXJSAQYG82r4oGhbNvcXACOk7t1oP7ccoAIBA==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz}
+    resolution: {tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz}
     version: 0.1.23
 
   '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.75/hashtree-nostr-pubsub-0.1.22.tgz':
@@ -649,18 +649,18 @@ snapshots:
       '@scure/base': 2.4.0
       '@scure/bip32': 2.4.0
 
-  '@cashu/coco-core@2.0.0(typescript@5.9.3)':
+  '@cashu/coco-core@2.0.1(typescript@5.9.3)':
     dependencies:
       '@cashu/cashu-ts': 5.0.0-rc.4
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
-      '@scure/bip32': 2.0.1
+      '@scure/bip32': 2.4.0
       typescript: 5.9.3
 
-  '@cashu/coco-indexeddb@2.0.0(@cashu/cashu-ts@5.0.0-rc.4)(@cashu/coco-core@2.0.0(typescript@5.9.3))(typescript@5.9.3)':
+  '@cashu/coco-indexeddb@2.0.1(@cashu/cashu-ts@5.0.0-rc.4)(@cashu/coco-core@2.0.1(typescript@5.9.3))(typescript@5.9.3)':
     dependencies:
       '@cashu/cashu-ts': 5.0.0-rc.4
-      '@cashu/coco-core': 2.0.0(typescript@5.9.3)
+      '@cashu/coco-core': 2.0.1(typescript@5.9.3)
       dexie: 4.4.2
       typescript: 5.9.3
 
