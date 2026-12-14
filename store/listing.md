@@ -45,7 +45,7 @@ Permission justifications:
 - storage: account state notifications, pending website signing approvals and tab sessions.
 - unlimitedStorage: the user's archive contains photos, videos and indexed event blocks that can exceed browser quotas.
 - alarms: resume queued deliveries, sync the archive and refresh the optional identity directory when due.
-- scripting: attach the packaged capture script to already-open supported profile tabs on installation.
+- scripting: attach the packaged capture and Nostr signer bridge scripts to already-open tabs on installation.
 - HTTPS site access: users choose Nostr clients, servers and media origins. Supported profiles supply archive content. Other HTTPS pages can request sign-in or a signature through the packaged Nostr provider. HTTP loopback access supports local media servers.
 
 ## Firefox fields
