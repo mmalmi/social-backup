@@ -3292,6 +3292,7 @@ test('self-quotes fetch and archive public originals on all three networks befor
     ig = 'https://www.instagram.com/p/MyPost/',
     other = 'https://www.instagram.com/p/Theirs/';
   const text = 'Read these: ' + [xLink, fb, ig, other, 'https://x.com/bob/status/11'].join(' ');
+  const card = { quoted_tweet_results: { result: publicTweetRecord('alice', '10', 'Card preview', 1600000000) } };
   const html = (url: string, body: string) => {
     const response = new Response(body, { headers: { 'content-type': 'text/html' } });
     Object.defineProperty(response, 'url', { value: url });
@@ -3301,28 +3302,15 @@ test('self-quotes fetch and archive public originals on all three networks befor
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, opts?: RequestInit) => {
     const url = String(input);
     assert.equal(opts?.credentials, 'omit');
-    if (url === 'https://x.com/alice/status/99' || url === 'https://x.com/alice/status/98') return publicTweet(input, text);
+    // X can expose the same quote as both a URL entity and a card, or just the card.
+    if (url === 'https://x.com/alice/status/99')
+      return html(url, publicTweetHTML('alice', '99', text.replace(xLink, 'https://t.co/quote'), 1700000000, [], {
+        ...card, url_entities: [{ url: 'https://t.co/quote', expanded_url: 'https://twitter.com/Alice/status/10?s=20' }],
+      }));
+    if (url === 'https://x.com/alice/status/98') return publicTweet(input, text);
+    if (url === 'https://x.com/alice/status/97') return html(url, publicTweetHTML('alice', '97', 'Again', 1700000000, [], card));
     reads.push(url);
-    if (url === xLink) {
-      const data = {
-        data: {
-          tweet_result_by_rest_id: {
-            result: {
-              __typename: 'Tweet',
-              rest_id: '10',
-              core: {
-                user_results: {
-                  result: { core: { screen_name: 'alice' }, privacy: { protected: false } },
-                },
-              },
-              details: { full_text: 'First on X', created_at_ms: 1600000000000 },
-              media_entities2: [],
-            },
-          },
-        },
-      };
-      return html(url, '<script>const data=' + JSON.stringify(JSON.stringify(data)) + '</script>');
-    }
+    if (url === xLink) return publicTweet(input, 'First on X', 1600000000);
     if (url.startsWith('https://www.facebook.com/plugins/post.php?')) {
       assert.equal(new URL(url).searchParams.get('href'), fb);
       return html(
@@ -3385,6 +3373,9 @@ test('self-quotes fetch and archive public originals on all three networks befor
     const references = [...parent.content.matchAll(/nostr:(nevent1[a-z0-9]+)/g)].map((m) =>
       decode(m[1]),
     );
+    assert.equal(references.length, 3);
+    const originalX = await find('x:10');
+    assert.equal(originalX.content, 'First on X');
     for (const [i, key] of ['x:10', 'facebook:22', 'instagram:MyPost'].entries()) {
       const original = await find(key);
       assert.ok(verifyEvent(original));
@@ -3403,10 +3394,15 @@ test('self-quotes fetch and archive public originals on all three networks befor
     );
     assert.equal((await db.getAll('outbox')).filter(row => row.relay === relayURL).length, 4);
     const before = reads.length;
-    await success('capture', { posts: [{ ...post, id: '98' }] }, x);
+    await success('capture', { posts: [{ ...post, id: '98' }, { ...post, id: '97', text: 'Again', hasQuoteCard: true }] }, x);
     await until(async () => !!(await db.getKey('sources', 'x:98')));
+    assert.equal((await find('x:98')).content, parent.content);
+    const again = await find('x:97');
+    assert.match(again.content, /^Again\n\nnostr:nevent1\w+$/);
+    assert.deepEqual(decode(again.content.split('nostr:')[1]), references[0]);
+    assert.deepEqual(again.tags.filter(([key]) => key === 'q'), [['q', originalX.id, '', owner]]);
     assert.equal(reads.length, before);
-    assert.equal(await db.count('events'), 5);
+    assert.equal(await db.count('events'), 6);
   } finally {
     held.resolve();
     await idle();

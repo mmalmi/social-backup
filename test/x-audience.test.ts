@@ -47,6 +47,20 @@ test('X signing fields come from the anonymous permalink and its author-scoped r
   } finally { await window.happyDOM.abort(); }
 });
 
+test('X uses the quote permalink for its exact short link and preserves other links and punctuation', async () => {
+  const short = 'https://t.co/quote', expanded = 'https://x.com/alice/status/10';
+  const read = (text: string) => readPublicXOriginal('alice', draft.id, async () => {
+    const body = publicTweetHTML('alice', draft.id, text, draft.time, [], {
+      legacy: { quoted_status_permalink: { url: short, expanded } },
+    });
+    const response = new Response(body, { headers: { 'content-type': 'text/html' } });
+    Object.defineProperty(response, 'url', { value: url });
+    return response;
+  });
+  assert.equal((await read(`See (${short}). ${short}2`))?.text, `See (${expanded}). ${short}2`);
+  assert.equal((await read(`See ${expanded}0`))?.text, `See ${expanded}0\n\n${expanded}`);
+});
+
 test('X replies to your own posts reply to their Nostr copies instead of their X URLs', () => {
   const secret = generateSecretKey(), owner = getPublicKey(secret);
   const link = (id: string) => 'https://x.com/alice/status/' + id;

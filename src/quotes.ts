@@ -4,9 +4,7 @@ import type { Archive, Capture, Settings, SocialCapture, SocialNetwork } from '.
 import { instagramPermalink, instagramProfile } from './instagram.ts';
 import { facebookPermalink, facebookPostURL } from './facebook.ts';
 import { xPermalink } from './x.ts';
-
-const postLinks = /https?:\/\/[^\s<>"`]+/gi;
-const trimLink = (token: string) => token.replace(/[.,!?;:\])}]+$/, '');
+import { postLinks, trimLink } from './post-links.ts';
 
 export interface QuoteTarget {
   network: SocialNetwork | 'x';

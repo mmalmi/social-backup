@@ -1,4 +1,5 @@
 import { xPermalink } from './x.ts';
+import { postLinks, trimLink } from './post-links.ts';
 import type { Capture } from './types.ts';
 
 function decode(value: string) {
@@ -59,7 +60,8 @@ function extractedPost(record: ReturnType<typeof tweetRecord>, author: string, i
     if (typeof item.url === 'string' && typeof item.expanded_url === 'string')
       text = text.split(item.url).join(item.expanded_url);
   }
-  const parts = [decode(text).trim()].filter(Boolean);
+  let caption = decode(text).trim();
+  const parts: string[] = [];
   const posters: string[] = [];
   const videos: string[] = [];
   for (const item of record.media_entities2) {
@@ -86,14 +88,29 @@ function extractedPost(record: ReturnType<typeof tweetRecord>, author: string, i
   }
   const child = record.quoted_tweet_results?.result;
   const childName = child?.core?.user_results?.result?.core?.screen_name;
+  const permalink = record.legacy?.quoted_status_permalink;
   const quote = xPermalink(
-    record.legacy?.quoted_status_permalink?.expanded ??
+    permalink?.expanded ??
       (childName && child?.rest_id
         ? 'https://x.com/' + childName + '/status/' + child.rest_id
         : ''),
   );
-  if ((record.quoted_tweet_results || record.legacy?.quoted_status_permalink) && !quote) return;
-  if (quote && quote.id !== id && !parts.includes(quote.url)) parts.push(quote.url);
+  if ((record.quoted_tweet_results || permalink) && !quote) return;
+  if (quote && quote.id !== id) {
+    // The card may repeat a link in the caption, or supply its only expansion.
+    let linked = false;
+    caption = caption.replace(postLinks, token => {
+      const link = trimLink(token);
+      if (link === permalink?.url && /^https:\/\/t\.co\/[a-z0-9]+$/i.test(link)) {
+        linked = true;
+        return quote.url + token.slice(link.length);
+      }
+      if (xPermalink(link)?.url === quote.url) linked = true;
+      return token;
+    });
+    if (!linked) parts.push(quote.url);
+  }
+  if (caption) parts.unshift(caption);
   if (!parts.length) return;
   return {
     id,

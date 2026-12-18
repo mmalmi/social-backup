@@ -7,10 +7,9 @@ import { isMetaMedia } from './social-media.ts';
 import { errorMessage } from './types.ts';
 import { xTemplate } from './model.ts';
 import { accountFetch, download, openMediaBlocks, storeDownloadedFile } from './media-files.ts';
+import { postLinks, trimLink } from './post-links.ts';
 
 // Only images on X's own CDN are discovered from bare links in a post.
-const linkPattern = /https?:\/\/[^\s<>"`]+/gi;
-const trimLink = (token: string) => token.replace(/[.,!?;:\])}]+$/, '');
 function isXImage(link: string) {
   try {
     const url = new URL(link);
@@ -26,7 +25,7 @@ export function publicCopyURL(value: string) {
 export function xImageURLs(text: string) {
   return [
     ...new Set(
-      Array.from(text.matchAll(linkPattern), (match) => trimLink(match[0])).filter(isXImage),
+      Array.from(text.matchAll(postLinks), (match) => trimLink(match[0])).filter(isXImage),
     ),
   ];
 }
@@ -73,7 +72,7 @@ export async function readyCaptureEntry(
     else event.tags.push(metadata);
   }
   if (urls.size) {
-    event.content = event.content.replace(linkPattern, (token) => {
+    event.content = event.content.replace(postLinks, (token) => {
       const link = urls.has(token) ? token : trimLink(token);
       return urls.has(link) ? urls.get(link)! + token.slice(link.length) : token;
     });
