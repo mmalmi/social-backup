@@ -41,8 +41,8 @@ importers:
         specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz
         version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz
       '@iris/svelte-ui':
-        specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-svelte-ui-0.1.9.tgz
-        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-svelte-ui-0.1.9.tgz(svelte@5.57.3)
+        specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz
+        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz(svelte@5.57.3)
       '@noble/curves':
         specifier: 2.4.0
         version: 2.4.0
@@ -78,8 +78,8 @@ importers:
         version: 5.57.3
     devDependencies:
       '@iris/release-tools':
-        specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-release-tools-0.2.1.tgz
-        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-release-tools-0.2.1.tgz
+        specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-release-tools-0.2.2.tgz
+        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-release-tools-0.2.2.tgz
       '@types/node':
         specifier: 26.6.5
         version: 26.6.5
@@ -314,13 +314,13 @@ packages:
     resolution: {integrity: sha512-B6groCtJFzoSCQ66ovQhDkAHcSWtN/JBNyojYmxUOGm6wgi3p1oLZ5btbGby/qzMsBFLOh9uIJ4kJBVVuxHKeQ==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz}
     version: 0.2.0
 
-  '@iris/release-tools@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-release-tools-0.2.1.tgz':
-    resolution: {integrity: sha512-Zjiioz4noJzdfMrv6KCZ/htXIxugX+NPYT1Hl3BxdvGtudaJ2HWt7zrJz604NhaYdaoAoRkdh638jCgN6nxWnw==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-release-tools-0.2.1.tgz}
-    version: 0.2.1
+  '@iris/release-tools@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-release-tools-0.2.2.tgz':
+    resolution: {integrity: sha512-MABvRh0nGV99Yyl0HhV4Ujn7LJtfZ9aOL0WFGquNc2hpyx9c+0YLeSmuaT56VS6q245yeY5cJ4PybsZXHQwETA==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-release-tools-0.2.2.tgz}
+    version: 0.2.2
 
-  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-svelte-ui-0.1.9.tgz':
-    resolution: {integrity: sha512-ZU0l/W71JMhtSN51w1Yx58MPxGQoQi2Jwj+nr++cgUvHmCG8jq8aiKX34evsZO1tKSyPZ9bmgqb3t2e/IR1kGA==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-svelte-ui-0.1.9.tgz}
-    version: 0.1.9
+  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz':
+    resolution: {integrity: sha512-kbWESpY27GZpnAeh9MN6aPhKawpHODUuGcQLLqchmv5HVw1wenPzacxD7OwczK3Co3JVeh9E4tt2CZuDFCNC/w==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz}
+    version: 0.4.1
     peerDependencies:
       svelte: ^5.0.0
 
@@ -785,9 +785,9 @@ snapshots:
 
   '@iris/profile-events@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz': {}
 
-  '@iris/release-tools@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-release-tools-0.2.1.tgz': {}
+  '@iris/release-tools@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-release-tools-0.2.2.tgz': {}
 
-  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-svelte-ui-0.1.9.tgz(svelte@5.57.3)':
+  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz(svelte@5.57.3)':
     dependencies:
       '@iris/profile-events': https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz
       minidenticons: 4.2.1
