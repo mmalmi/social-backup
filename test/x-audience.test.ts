@@ -295,3 +295,75 @@ test('X guest GraphQL refreshes expired guest tokens and rediscovers rotated que
   version = 'v2';
   assert.equal((await readPublicXOriginal('alice', '321', fetcher))?.text, 'After deploy');
 });
+
+test('X falls back to publish.x.com/oembed when guest GraphQL is blocked and still verifies author and media', async () => {
+  const id = '2137676766294479124';
+  const postUrl = 'https://x.com/alice/status/' + id;
+  const oembedPayload = (author: string, postId: string, bodyHtml: string) => JSON.stringify({
+    type: 'rich',
+    url: 'https://x.com/' + author + '/status/' + postId,
+    author_url: 'https://x.com/' + author,
+    html: `<blockquote class="twitter-tweet"><p lang="en" dir="ltr">${bodyHtml}</p>&mdash; Alice (@${author}) <a href="https://x.com/${author}/status/${postId}">December 28, 2026</a></blockquote>`,
+  });
+  const calls: string[] = [];
+  const oembedBodies = new Map<string, string>([
+    [id, oembedPayload('alice', id, 'Hello &amp; welcome!<br><br><a href="https://x.com/bob">@bob</a>')],
+    ['2137676766294479125', oembedPayload('alice', '2137676766294479125', 'Photo caption <a href="https://t.co/abc">https://t.co/abc</a> <a href="https://t.co/pic1">pic.twitter.com/pic1</a>')],
+    ['2137676766294479126', oembedPayload('bob', '2137676766294479126', 'Spoofed author')],
+  ]);
+  const fetcher: typeof fetch = async (input, init) => {
+    const href = String(input);
+    calls.push(href.split('?')[0]);
+    assert.equal(init?.credentials, 'omit');
+    assert.equal(init?.referrerPolicy, 'no-referrer');
+    if (href.startsWith('https://x.com/alice/status/')) {
+      const html = '<!doctype html><script>window.__INITIAL_DATA__={"isSsrDisabled":true};</script>';
+      const res = new Response(html, { headers: { 'content-type': 'text/html' } });
+      Object.defineProperty(res, 'url', { value: href });
+      return res;
+    }
+    if (href.startsWith('https://publish.x.com/oembed?')) {
+      const target = new URL(href).searchParams.get('url') ?? '';
+      const targetId = target.split('/').pop() ?? '';
+      const body = oembedBodies.get(targetId);
+      return body ? new Response(body, { headers: { 'content-type': 'application/json' } }) : new Response('', { status: 404 });
+    }
+    throw Error('Unexpected request: ' + href);
+  };
+
+  // First call detects client shell without GraphQL config and falls back to oembed.
+  const plain = await readPublicXThread('alice', id, fetcher, AbortSignal.timeout(5000), fetcher, {
+    id, author: 'alice', time: 1798496831, text: 'Hello & welcome!\n\n@bob',
+  });
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].visibility, 'public');
+  assert.equal(plain[0].text, 'Hello & welcome!\n\n@bob');
+  assert.equal(plain[0].time, Math.floor(Number((BigInt(id) >> 22n) + 1288834974657n) / 1000));
+
+  // Second call goes straight to oembed during GraphQL backoff and confirms DOM photo capture.
+  const beforePhoto = calls.length;
+  const photoId = '2137676766294479125';
+  const photoDom = {
+    id: photoId, author: 'alice', time: 1798496831,
+    text: 'Photo caption https://example.com/demo\n\nhttps://pbs.twimg.com/media/pic1.jpg',
+  };
+  const withPhoto = await readPublicXThread('alice', photoId, fetcher, AbortSignal.timeout(5000), fetcher, photoDom);
+  assert.equal(calls.length - beforePhoto, 1);
+  assert.equal(withPhoto.length, 1);
+  assert.equal(withPhoto[0].text, photoDom.text);
+
+  // Rejects DOM attachment on a text-only post, caption mismatch, truncated DOM, replies-tab fallback ('none'), and wrong author.
+  assert.deepEqual(await readPublicXThread('alice', id, fetcher, AbortSignal.timeout(5000), fetcher, {
+    id, author: 'alice', time: 1798496831, text: 'Hello & welcome!\n\n@bob\n\nhttps://pbs.twimg.com/media/fake.jpg',
+  }), []);
+  assert.deepEqual(await readPublicXThread('alice', id, fetcher, AbortSignal.timeout(5000), fetcher, {
+    id, author: 'alice', time: 1798496831, text: 'Different text',
+  }), []);
+  assert.deepEqual(await readPublicXThread('alice', id, fetcher, AbortSignal.timeout(5000), fetcher, {
+    id, author: 'alice', time: 1798496831, text: 'Hello & welcome!\n\n@bob', truncated: true,
+  }), []);
+  assert.deepEqual(await readPublicXThread('alice', id, fetcher, AbortSignal.timeout(5000), fetcher, 'none'), []);
+  assert.equal(await readPublicXOriginal('alice', '2137676766294479126', fetcher), undefined);
+  assert.equal(await readPublicXOriginal('alice', '2137676766294479999', fetcher), undefined);
+  assert.ok(postUrl.endsWith(id));
+});

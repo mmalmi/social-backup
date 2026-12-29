@@ -4,7 +4,9 @@ import type { Capture } from './types.ts';
 
 const GUEST_ACTIVATE_URL = 'https://api.x.com/1.1/guest/activate.json';
 const X_GRAPHQL_BASE = 'https://api.x.com/graphql/';
+const OEMBED_URL = 'https://publish.x.com/oembed';
 const GUEST_TOKEN_TTL_MS = 15 * 60 * 1000;
+const GRAPHQL_BACKOFF_MS = 10 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_DISCOVERY_CHUNKS = 40;
 const ANON_REQUEST: RequestInit = {
@@ -32,6 +34,7 @@ interface XWebState {
   guestToken?: string;
   guestTokenAt: number;
   guestTokenPending?: Promise<string | undefined>;
+  graphqlRetryAt: number;
   ops: Map<OpName, RelayOp>;
   opPending: Map<OpName, Promise<RelayOp | undefined>>;
   scanned: Map<string, Promise<void>>;
@@ -43,7 +46,7 @@ const xWebStates = new WeakMap<typeof fetch, XWebState>();
 function xWebState(cacheKey: typeof fetch): XWebState {
   let state = xWebStates.get(cacheKey);
   if (!state) {
-    state = { guestTokenAt: 0, ops: new Map(), opPending: new Map(), scanned: new Map() };
+    state = { guestTokenAt: 0, graphqlRetryAt: 0, ops: new Map(), opPending: new Map(), scanned: new Map() };
     xWebStates.set(cacheKey, state);
   }
   return state;
@@ -663,6 +666,139 @@ async function originalPage(
   return readPublicPage(response);
 }
 
+function isXClientShell(html: string) {
+  return html.includes('"isSsrDisabled":true') ||
+    html.includes('entry-client-logged-out') ||
+    html.includes('window.__INITIAL_DATA__=');
+}
+
+interface OembedPost {
+  text: string;
+  hasMediaLink: boolean;
+  hasShortLink: boolean;
+  timeMs?: number;
+  dateMs?: number;
+}
+
+function snowflakeMillis(id: string) {
+  if (id.length < 15 || !/^\d{15,20}$/.test(id)) return;
+  const ms = Number((BigInt(id) >> 22n) + 1288834974657n);
+  if (Number.isSafeInteger(ms) && ms > 0 && ms <= Date.now() + 300000) return ms;
+}
+
+function parseOembedHTML(html: string, author: string, id: string): OembedPost | undefined {
+  const block = /<blockquote\b[^>]*class="twitter-tweet"[^>]*>([\s\S]*?)<\/blockquote>/i.exec(html)?.[1];
+  const rawBody = block && /<p\b[^>]*>([\s\S]*?)<\/p>/i.exec(block)?.[1];
+  if (rawBody === undefined) return;
+  const mediaAnchor = /<a\b[^>]*href="https:\/\/t\.co\/[a-z0-9]+"[^>]*>(?:pic\.twitter\.com|pic\.x\.com)\/[^<]+<\/a>/gi;
+  const hasMediaLink = mediaAnchor.test(rawBody);
+  const withoutMedia = rawBody.replace(mediaAnchor, '');
+  const hasShortLink = /https:\/\/t\.co\/[a-z0-9]+/i.test(withoutMedia);
+  const withLinks = withoutMedia
+    .replace(/<br\s*\/?\s*>/gi, '\n')
+    .replace(/<a\b[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (_, href: string, inner: string) => {
+      const label = decode(inner.replace(/<[^>]*>/g, '')).trim();
+      return /^[@#$]/.test(label) ? label : href;
+    })
+    .replace(/<[^>]*>/g, '');
+  const text = decode(withLinks).trim();
+  const datePattern = new RegExp(
+    `<a\\b[^>]*href="https:\\/\\/(?:x|twitter)\\.com\\/${author}\\/status\\/${id}(?:\\?[^"]*)?"[^>]*>([^<]+)<\\/a>`,
+    'i',
+  );
+  const dateLabel = datePattern.exec(block!)?.[1]?.trim();
+  const parsedDate = dateLabel ? Date.parse(dateLabel + ' UTC') : NaN;
+  const dateMs = Number.isSafeInteger(parsedDate) && parsedDate > 0 && parsedDate <= Date.now() + 86400000
+    ? parsedDate
+    : undefined;
+  return { text, hasMediaLink, hasShortLink, timeMs: snowflakeMillis(id), dateMs };
+}
+
+async function readOembedPost(
+  author: string,
+  id: string,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+): Promise<OembedPost | undefined> {
+  const url = 'https://x.com/' + author + '/status/' + id;
+  const query = new URLSearchParams({ url, omit_script: 'true' });
+  const response = await fetcher(OEMBED_URL + '?' + query, { ...ANON_REQUEST, signal });
+  const text = await readBoundedText(response, 262144);
+  if (!text) return;
+  try {
+    const embed = JSON.parse(text);
+    if (
+      embed?.type !== 'rich' ||
+      typeof embed.url !== 'string' ||
+      embed.url.toLowerCase() !== url ||
+      typeof embed.author_url !== 'string' ||
+      embed.author_url.toLowerCase() !== 'https://x.com/' + author ||
+      typeof embed.html !== 'string'
+    )
+      return;
+    return parseOembedHTML(embed.html, author, id);
+  } catch {
+    return;
+  }
+}
+
+function oembedToOriginal(oembed: OembedPost, author: string, id: string): Capture | undefined {
+  const ms = oembed.timeMs ?? oembed.dateMs;
+  if (!ms || !oembed.text) return;
+  // Long note_tweets are truncated with an ellipsis in oembed; avoid publishing half a post without DOM text.
+  if (oembed.text.endsWith('…') && oembed.text.length >= 250) return;
+  return {
+    id,
+    author,
+    time: Math.floor(ms / 1000),
+    ...(oembed.timeMs && oembed.timeMs % 1000 ? { timeMs: oembed.timeMs } : {}),
+    text: oembed.text,
+    visibility: 'public',
+  };
+}
+
+function normalizedNonLinkText(value: string) {
+  return value.replace(postLinks, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function confirmDomWithOembed(fallback: Capture, oembed: OembedPost): Capture | undefined {
+  if (fallback.visibility === 'private' || fallback.truncated) return;
+  const mediaLines: string[] = [];
+  const captionLines: string[] = [];
+  for (const part of fallback.text.split(/\n\n+/)) {
+    const trimmed = part.trim();
+    if (/^https:\/\/(?:pbs|video)\.twimg\.com\/\S+$/i.test(trimmed)) mediaLines.push(trimmed);
+    else captionLines.push(trimmed);
+  }
+  // Never attach DOM media unless X's public embed confirms the post carries media.
+  if (mediaLines.length && !oembed.hasMediaLink) return;
+  const domNorm = normalizedNonLinkText(captionLines.join('\n\n'));
+  const embedNorm = normalizedNonLinkText(oembed.text);
+  const matches =
+    domNorm === embedNorm ||
+    (embedNorm.endsWith('…') && embedNorm.length >= 100 && domNorm.startsWith(embedNorm.slice(0, -1).trimEnd()));
+  if (!matches) return;
+  const ms = oembed.timeMs;
+  if (!ms && oembed.dateMs !== undefined && Math.abs(fallback.time * 1000 - oembed.dateMs) > 48 * 3600 * 1000) return;
+  const time = ms ? Math.floor(ms / 1000) : fallback.time;
+  const timeMs = ms && ms % 1000 ? ms : fallback.timeMs;
+  // For plain text posts with no links or attachments, prefer the verified oembed text directly.
+  const text = !mediaLines.length && !fallback.hasQuoteCard && !oembed.hasShortLink && !oembed.hasMediaLink && !oembed.text.endsWith('…')
+    ? oembed.text
+    : fallback.text;
+  if (!text.trim()) return;
+  return {
+    id: fallback.id,
+    author: fallback.author,
+    time,
+    ...(timeMs ? { timeMs } : {}),
+    text,
+    visibility: 'public',
+    ...(fallback.posters?.length ? { posters: fallback.posters } : {}),
+    ...(fallback.videos?.length ? { videos: fallback.videos } : {}),
+  };
+}
+
 export async function readPublicXOriginal(
   author: string,
   id: string,
@@ -671,30 +807,46 @@ export async function readPublicXOriginal(
   cacheKey = fetcher,
 ) {
   const state = xWebState(cacheKey);
+  if (state.graphqlRetryAt > Date.now()) {
+    const oembed = await readOembedPost(author, id, fetcher, signal);
+    return oembed && oembedToOriginal(oembed, author, id);
+  }
   if (state.bearer && state.ops.has('TweetResultByRestId')) {
     const result = await queryXGraphQL(state, 'TweetResultByRestId', { restId: id, withFocalTweet: true }, fetcher, signal);
     if (result.ok) {
       const record = (result.data.tweet_result_by_rest_id as { result?: ReturnType<typeof tweetRecord> } | undefined)?.result;
       return extractedPost(record, author, id);
     }
-    if (!result.stale) return;
+    if (!result.stale) {
+      state.graphqlRetryAt = Date.now() + GRAPHQL_BACKOFF_MS;
+      const oembed = await readOembedPost(author, id, fetcher, signal);
+      return oembed && oembedToOriginal(oembed, author, id);
+    }
     invalidateXWeb(state);
   }
   const html = await originalPage(author, id, fetcher, signal);
   const ssrRecord = tweetRecord(html);
   if (ssrRecord) return extractedPost(ssrRecord, author, id);
   const shell = parseXWebShell(html);
-  if (!shell) return;
-  syncShell(state, shell);
-  const [op] = await Promise.all([
-    ensureOp(state, shell, 'TweetResultByRestId', fetcher, signal),
-    ensureGuestToken(state, shell.bearer, fetcher, signal),
-  ]);
-  if (!op) return;
-  const result = await queryXGraphQL(state, 'TweetResultByRestId', { restId: id, withFocalTweet: true }, fetcher, signal);
-  if (!result.ok) return;
-  const record = (result.data.tweet_result_by_rest_id as { result?: ReturnType<typeof tweetRecord> } | undefined)?.result;
-  return extractedPost(record, author, id);
+  if (shell) {
+    syncShell(state, shell);
+    const [op] = await Promise.all([
+      ensureOp(state, shell, 'TweetResultByRestId', fetcher, signal),
+      ensureGuestToken(state, shell.bearer, fetcher, signal),
+    ]);
+    if (op) {
+      const result = await queryXGraphQL(state, 'TweetResultByRestId', { restId: id, withFocalTweet: true }, fetcher, signal);
+      if (result.ok) {
+        const record = (result.data.tweet_result_by_rest_id as { result?: ReturnType<typeof tweetRecord> } | undefined)?.result;
+        return extractedPost(record, author, id);
+      }
+    }
+  }
+  if (shell || isXClientShell(html)) {
+    state.graphqlRetryAt = Date.now() + GRAPHQL_BACKOFF_MS;
+    const oembed = await readOembedPost(author, id, fetcher, signal);
+    return oembed && oembedToOriginal(oembed, author, id);
+  }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -768,8 +920,17 @@ export async function readPublicXThread(
   fetcher = fetch,
   signal = AbortSignal.timeout(10000),
   cacheKey = fetcher,
+  fallback?: Capture | 'none',
 ): Promise<Capture[]> {
   const state = xWebState(cacheKey);
+  const viaOembed = async () => {
+    if (fallback === 'none') return [];
+    const oembed = await readOembedPost(author, id, fetcher, signal);
+    if (!oembed) return [];
+    const verified = fallback ? confirmDomWithOembed(fallback, oembed) : oembedToOriginal(oembed, author, id);
+    return verified ? [verified] : [];
+  };
+  if (state.graphqlRetryAt > Date.now()) return viaOembed();
   const queryThread = async (): Promise<{ done: true; posts: Capture[] } | { done: false; stale?: boolean }> => {
     const useDetail = state.ops.has('TweetDetail');
     const opName: OpName = useDetail ? 'TweetDetail' : 'TweetResultByRestId';
@@ -799,25 +960,35 @@ export async function readPublicXThread(
   if (state.bearer && state.ops.has('TweetDetail')) {
     const first = await queryThread();
     if (first.done) return first.posts;
-    if (!first.stale) return [];
+    if (!first.stale) {
+      state.graphqlRetryAt = Date.now() + GRAPHQL_BACKOFF_MS;
+      return viaOembed();
+    }
     invalidateXWeb(state);
   }
   const html = await originalPage(author, id, fetcher, signal);
   const ssrRecord = tweetRecord(html);
   if (ssrRecord) return extractedThread(ssrRecord, conversationTweets(html), author, id);
   const shell = parseXWebShell(html);
-  if (!shell) return [];
-  syncShell(state, shell);
-  const [detailOp] = await Promise.all([
-    ensureOp(state, shell, 'TweetDetail', fetcher, signal),
-    ensureGuestToken(state, shell.bearer, fetcher, signal),
-  ]);
-  if (!detailOp && !state.ops.has('TweetResultByRestId')) {
-    await ensureOp(state, shell, 'TweetResultByRestId', fetcher, signal);
+  if (shell) {
+    syncShell(state, shell);
+    const [detailOp] = await Promise.all([
+      ensureOp(state, shell, 'TweetDetail', fetcher, signal),
+      ensureGuestToken(state, shell.bearer, fetcher, signal),
+    ]);
+    if (!detailOp && !state.ops.has('TweetResultByRestId')) {
+      await ensureOp(state, shell, 'TweetResultByRestId', fetcher, signal);
+    }
+    if (state.ops.has('TweetDetail') || state.ops.has('TweetResultByRestId')) {
+      const second = await queryThread();
+      if (second.done) return second.posts;
+    }
   }
-  if (!state.ops.has('TweetDetail') && !state.ops.has('TweetResultByRestId')) return [];
-  const second = await queryThread();
-  return second.done ? second.posts : [];
+  if (shell || isXClientShell(html)) {
+    state.graphqlRetryAt = Date.now() + GRAPHQL_BACKOFF_MS;
+    return viaOembed();
+  }
+  return [];
 }
 
 async function readPublicPage(response: Response) {

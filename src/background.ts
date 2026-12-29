@@ -1524,7 +1524,8 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
       const matchesPage = (url?: string) => !!url && !!handle && captureNetwork(url) === network &&
         (network === 'x' ? profileHandle(url) === handle : socialProfile(network, url) === handle ||
           (network === 'instagram' && !!instagramPermalink(url, handle)));
-      if (!selected?.capture || !handle || !matchesPage(capturePage(sender)))
+      const pageUrl = capturePage(sender);
+      if (!selected?.capture || !handle || !matchesPage(pageUrl))
         throw Error('Outside the selected profile.');
       if (!(await sessionKey())) throw Error('Capture is paused in read-only mode.');
       if (!Array.isArray(msg.posts) || msg.posts.length > 50) throw Error('Invalid capture batch.');
@@ -1535,13 +1536,17 @@ async function route(msg: Message, sender: Sender): Promise<Result<Action>> {
           if ('source' in post) throw Error('Invalid capture source.');
           xTemplate(post, handle);
         }
+        // Replies on /with_replies need their verified parent post, which oembed cannot supply.
+        const onRepliesTab = !!pageUrl && /\/with_replies\/?$/i.test(new URL(pageUrl).pathname);
         // A visible post gets its own audience check. Never replace a restricted
         // or unverified row with a copy embedded in another post's conversation.
         const visible = new Set(msg.posts.map(post => post.id));
         for (let start = 0; start < msg.posts.length; start += 4) {
           const group = await Promise.all(msg.posts.slice(start, start + 4).map(async post => {
             if (post.visibility === 'private') return post.truncated ? undefined : post;
-            const [original, ...replies] = await readPublicXThread(handle, post.id).catch(() => []);
+            const [original, ...replies] = await readPublicXThread(
+              handle, post.id, fetch, undefined, fetch, onRepliesTab ? 'none' : post,
+            ).catch(() => []);
             for (const reply of replies) {
               if (!visible.has(reply.id) && threadReplies.size < 50) threadReplies.set(reply.id, reply);
             }

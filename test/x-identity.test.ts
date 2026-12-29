@@ -70,6 +70,30 @@ test('a proof tweet must be by the claimed handle and name the claimant key', as
   assert.equal(guestCalls, 1);
   throttleNext = true;
   await assert.rejects(checkXProof(claim, shellFetcher), XRateLimited);
+
+  // Proof checks also succeed via publish.x.com/oembed if guest GraphQL returns 403.
+  const blockedId = '2137676766294479124';
+  const oembedFetcher: typeof fetch = async (input) => {
+    const href = String(input);
+    if (href.startsWith('https://x.com/')) {
+      const html = `<script>const auth={"Authorization":"${bearer}"};</script><script>window.__INITIAL_DATA__=${JSON.stringify({ appMetadata: { appVersion: 'blk1' }, isSsrDisabled: true, routeChunkHrefs: [chunk] })};</script>`;
+      const res = new Response(html, { headers: { 'content-type': 'text/html' } });
+      Object.defineProperty(res, 'url', { value: href });
+      return res;
+    }
+    if (href === chunk) return new Response('params:{id:`BlockedOp1234`,metadata:{},name:`TweetResultByRestId`,operationKind:`query`,providedVariables:{}}');
+    if (href === 'https://api.x.com/1.1/guest/activate.json') return new Response('', { status: 403 });
+    if (href.startsWith('https://publish.x.com/oembed?')) {
+      return new Response(JSON.stringify({
+        type: 'rich',
+        url: 'https://x.com/alice/status/' + blockedId,
+        author_url: 'https://x.com/alice',
+        html: `<blockquote class="twitter-tweet"><p lang="en" dir="ltr">${proofText(pubkey)}<br><br>Backed up with <a href="https://t.co/xyz">https://t.co/xyz</a></p>&mdash; Alice (@alice) <a href="https://x.com/alice/status/${blockedId}">December 28, 2026</a></blockquote>`,
+      }));
+    }
+    throw Error('Unexpected request: ' + href);
+  };
+  assert.equal(await checkXProof({ ...claim, proof: blockedId }, oembedFetcher), true);
 });
 
 test('linking replaces only the X claim and following keeps existing contacts', () => {
