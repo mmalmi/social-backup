@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { npubEncode } from 'nostr-tools/nip19';
 import { checkXProof, contactsTemplate, identityTemplate, proofText, XRateLimited, xClaims } from '../src/x-identity.ts';
-import { publicTweetHTML } from './fixtures.ts';
+import { publicTweetHTML, publicTweetRecord } from './fixtures.ts';
 
 const secret = generateSecretKey(), pubkey = getPublicKey(secret);
 const page = (author: string, id: string, text: string, status = 200) => {
@@ -38,6 +38,38 @@ test('a proof tweet must be by the claimed handle and name the claimant key', as
   assert.equal(await checkXProof(claim, async () => page('alice', '99', proofText(other))), false);
   assert.equal(await checkXProof(claim, async () => page('alice', '99', '', 404)), false);
   await assert.rejects(checkXProof(claim, async () => page('alice', '99', '', 429)), XRateLimited);
+
+  // Client-only X pages share the discovered guest GraphQL client across proof checks and surface 429s.
+  const bearer = 'Bearer ' + 'D'.repeat(60);
+  const chunk = 'https://abs.twimg.com/x-web/x-web/assets/proof-v1.js';
+  let guestCalls = 0, throttleNext = false;
+  const shellFetcher: typeof fetch = async (input) => {
+    const href = String(input);
+    if (href.startsWith('https://x.com/')) {
+      const html = `<script>const auth={"Authorization":"${bearer}"};</script>` +
+        `<script>window.__INITIAL_DATA__=${JSON.stringify({ appMetadata: { appVersion: 'proof1' }, routeChunkHrefs: [chunk] })};</script>`;
+      const res = new Response(html, { headers: { 'content-type': 'text/html' } });
+      Object.defineProperty(res, 'url', { value: href });
+      return res;
+    }
+    if (href === chunk) return new Response('params:{id:`ProofOpId1234`,metadata:{},name:`TweetResultByRestId`,operationKind:`query`,providedVariables:{}}');
+    if (href === 'https://api.x.com/1.1/guest/activate.json') {
+      guestCalls++;
+      return new Response(JSON.stringify({ guest_token: '555566667777' }));
+    }
+    if (href.startsWith('https://api.x.com/graphql/ProofOpId1234/TweetResultByRestId?')) {
+      if (throttleNext) return new Response('', { status: 429 });
+      const vars = JSON.parse(new URL(href).searchParams.get('variables')!);
+      const text = vars.restId === '99' ? proofText(pubkey) : proofText(other);
+      return new Response(JSON.stringify({ data: { tweet_result_by_rest_id: { result: publicTweetRecord('alice', vars.restId, text, 1700000000) } } }));
+    }
+    throw Error('Unexpected request: ' + href);
+  };
+  assert.equal(await checkXProof(claim, shellFetcher), true);
+  assert.equal(await checkXProof({ ...claim, proof: '100' }, shellFetcher), false);
+  assert.equal(guestCalls, 1);
+  throttleNext = true;
+  await assert.rejects(checkXProof(claim, shellFetcher), XRateLimited);
 });
 
 test('linking replaces only the X claim and following keeps existing contacts', () => {

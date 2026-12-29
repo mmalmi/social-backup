@@ -60,7 +60,7 @@ export async function checkXProof(claim: XClaim, fetcher: typeof fetch = fetch) 
     if (response.status === 429) throw new XRateLimited();
     return response;
   };
-  const post = await readPublicXOriginal(claim.handle, claim.proof, limited, AbortSignal.timeout(10000));
+  const post = await readPublicXOriginal(claim.handle, claim.proof, limited, AbortSignal.timeout(10000), fetcher);
   return !!post && post.author === claim.handle && isProofPost(post.text, claim.pubkey);
 }
 

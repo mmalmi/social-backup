@@ -5,12 +5,12 @@ import { openDB } from 'idb';
 import { generateSecretKey, finalizeEvent, getPublicKey } from 'nostr-tools/pure';
 import { unzipSync, strFromU8 } from 'fflate';
 import { Window } from 'happy-dom';
-import { readPublicXOriginal } from '../src/x-audience.ts';
+import { readPublicXOriginal, readPublicXThread } from '../src/x-audience.ts';
 import { capturePosts } from '../src/x.ts';
 import { xTemplate } from '../src/model.ts';
 import { shareableMediaHashes } from '../src/legacy-x.ts';
 import { openArchive, readPointer, inventory, queueBroadcast, dump } from '../src/archive.ts';
-import { article, publicTweetHTML } from './fixtures.ts';
+import { article, publicTweetHTML, publicTweetRecord } from './fixtures.ts';
 
 const draft = { id: '321', author: 'alice', time: 1234, text: 'Line one\nLine two & three' };
 const url = 'https://x.com/alice/status/321';
@@ -143,4 +143,155 @@ test('old X backups preserve their contents locally and lose pending public send
       await db.put('mediaRefs',{eventId:id,url:'https://photo.example/'+i,sha256:hashes[i],fallbacks:[],servers:[],poster:false,status:'saved',invalidHash:false});
     assert.deepEqual(await shareableMediaHashes(db),new Set([hashes[0]]));
   } finally { db.close(); }
+});
+
+test('X client-only shell resolves signed-out posts and threads via guest GraphQL, ignoring foreign chunk URLs', async () => {
+  const bearer = 'Bearer ' + 'A'.repeat(60);
+  const detailChunk = 'https://abs.twimg.com/x-web/x-web/assets/detail-v1.js';
+  const singleChunk = 'https://abs.twimg.com/x-web/x-web/assets/single-v1.js';
+  const entryUrl = 'https://abs.twimg.com/x-web/x-web/entry-client-logged-out-v1.js';
+  const shellHTML = (version: string, chunks: string[], auth = bearer) =>
+    `<!doctype html><script>const auth={"Authorization":"${auth}"};</script>` +
+    `<link rel="modulepreload" href="${entryUrl}">` +
+    `<script>window.__INITIAL_DATA__=${JSON.stringify({ appMetadata: { appVersion: version }, isSsrDisabled: true, routeChunkHrefs: chunks })};</script>`;
+  const reply = publicTweetRecord('alice', '322', 'Follow-up', 1235, [], {
+    reply_to_results: { rest_id: '321' },
+    reply_to_user_results: { result: { core: { screen_name: 'alice' } } },
+  });
+  const media = [{
+    type: 'video',
+    expanded_url: 'https://x.com/alice/status/321/video/1',
+    media_url_https: 'https://pbs.twimg.com/thumb.jpg',
+    video_info: { variants: [{ bitrate: 800, url: 'https://video.twimg.com/clip.mp4' }] },
+  }];
+  const fullFocal = publicTweetRecord('alice', '321', 'Video post https://t.co/m', 1234, media, {
+    details: { full_text: 'Video post https://t.co/m', display_text_range: [0, 10], created_at_ms: 1234000 },
+  });
+  // Slim top-level metadata lacks media expanded_url, video_info and display_text_range (matching live X).
+  const slimHead = {
+    __typename: 'Tweet',
+    rest_id: '321',
+    core: { user_results: { result: { core: { screen_name: 'alice' } } } },
+    details: { full_text: 'Video post https://t.co/m', created_at_ms: 1234000 },
+    media_entities2: [{ type: 'video', media_url_https: 'https://pbs.twimg.com/thumb.jpg' }],
+  };
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const href = String(input);
+    calls.push((init?.method ?? 'GET') + ' ' + href.split('?')[0]);
+    assert.equal(init?.credentials, 'omit');
+    assert.equal(init?.referrerPolicy, 'no-referrer');
+    if (href === url) {
+      const html = shellHTML('v1', ['https://evil.example/x-web/bad.js', 'https://abs.twimg.com/other/bad.js', detailChunk, singleChunk]);
+      const res = new Response(html, { headers: { 'content-type': 'text/html' } });
+      Object.defineProperty(res, 'url', { value: url });
+      return res;
+    }
+    if (href === detailChunk) {
+      return new Response('params:{id:`DetailOpId12345`,metadata:{name:`ignored`},name:`TweetDetail`,operationKind:`query`,text:null,providedVariables:{__relay_internal__pv__flagA:a}}');
+    }
+    if (href === singleChunk) {
+      return new Response('params:{id:`SingleOpId12345`,metadata:{},name:`TweetResultByRestId`,operationKind:`query`,text:null,providedVariables:{__relay_internal__pv__flagB:b}}');
+    }
+    if (href === 'https://api.x.com/1.1/guest/activate.json') {
+      assert.equal(init?.method, 'POST');
+      assert.equal((init?.headers as Record<string, string>).Authorization, bearer);
+      return new Response(JSON.stringify({ guest_token: '998877665544' }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (href.startsWith('https://api.x.com/graphql/DetailOpId12345/TweetDetail?')) {
+      const vars = JSON.parse(new URL(href).searchParams.get('variables')!);
+      assert.equal(vars.focalTweetId, '321');
+      assert.equal(vars.withFocalTweet, true);
+      assert.equal(vars.__relay_internal__pv__flagA, false);
+      assert.equal((init?.headers as Record<string, string>)['x-guest-token'], '998877665544');
+      return new Response(JSON.stringify({
+        data: {
+          tweet_result_by_rest_id: { result: slimHead },
+          threaded_conversation_with_injections_v2: {
+            instructions: [{
+              __typename: 'TimelineAddEntries',
+              entries: [
+                { content: { itemContent: { tweet_results: { result: fullFocal } } } },
+                { content: { items: [{ item: { itemContent: { tweet_results: { result: reply } } } }] } },
+              ],
+            }],
+          },
+        },
+      }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (href.startsWith('https://api.x.com/graphql/SingleOpId12345/TweetResultByRestId?')) {
+      const vars = JSON.parse(new URL(href).searchParams.get('variables')!);
+      assert.equal(vars.restId, '322');
+      assert.equal(vars.__relay_internal__pv__flagB, false);
+      return new Response(JSON.stringify({ data: { tweet_result_by_rest_id: { result: reply } } }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    throw Error('Unexpected request: ' + href);
+  };
+
+  // Cold start discovers both operations in one batch and recovers the full video focal tweet + self-reply.
+  const thread = await readPublicXThread('alice', '321', fetcher);
+  assert.equal(thread.length, 2);
+  assert.equal(thread[0].text, 'Video post\n\nhttps://video.twimg.com/clip.mp4');
+  assert.deepEqual(thread[0].videos, ['https://video.twimg.com/clip.mp4']);
+  assert.equal(thread[1].id, '322');
+  assert.deepEqual(thread[1].replyTo, { author: 'alice', id: '321' });
+  assert.ok(!calls.some(call => call.includes('evil.example') || call.includes('/other/bad.js')));
+
+  // Warm cache reuses the discovered op and guest token in a single GraphQL request.
+  const beforeWarm = calls.length;
+  const second = await readPublicXOriginal('alice', '322', fetcher);
+  assert.equal(second?.text, 'Follow-up');
+  assert.equal(calls.length - beforeWarm, 1);
+});
+
+test('X guest GraphQL refreshes expired guest tokens and rediscovers rotated query IDs', async () => {
+  const bearer = 'Bearer ' + 'B'.repeat(60);
+  const chunkV1 = 'https://abs.twimg.com/x-web/x-web/assets/single-v1.js';
+  const chunkV2 = 'https://abs.twimg.com/x-web/x-web/assets/single-v2.js';
+  let version = 'v1';
+  let tokenSeq = 0;
+  let expiredOnce = false;
+  const shell = (ver: string, chunk: string) =>
+    `<!doctype html><script>const auth={"Authorization":"${bearer}"};</script>` +
+    `<script>window.__INITIAL_DATA__=${JSON.stringify({ appMetadata: { appVersion: ver }, routeChunkHrefs: [chunk] })};</script>`;
+  const fetcher: typeof fetch = async (input, init) => {
+    const href = String(input);
+    if (href === url) {
+      const res = new Response(shell(version, version === 'v1' ? chunkV1 : chunkV2), { headers: { 'content-type': 'text/html' } });
+      Object.defineProperty(res, 'url', { value: url });
+      return res;
+    }
+    if (href === chunkV1) return new Response('params:{id:`OldQueryId123`,metadata:{},name:`TweetResultByRestId`,operationKind:`query`,providedVariables:{__relay_internal__pv__old:a}}');
+    if (href === chunkV2) return new Response('params:{id:`NewQueryId456`,metadata:{},name:`TweetResultByRestId`,operationKind:`query`,providedVariables:{__relay_internal__pv__new:b}}');
+    if (href === 'https://api.x.com/1.1/guest/activate.json') {
+      return new Response(JSON.stringify({ guest_token: '100000000' + (++tokenSeq) }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (href.startsWith('https://api.x.com/graphql/OldQueryId123/TweetResultByRestId?')) {
+      const token = (init?.headers as Record<string, string>)['x-guest-token'];
+      if (!expiredOnce && token === '1000000001') {
+        expiredOnce = true;
+        return new Response('{"errors":[{"code":239}]}', { status: 403 });
+      }
+      if (version === 'v2') {
+        return new Response('{"errors":[{"code":"GRAPHQL_VALIDATION_FAILED"}]}', { status: 422 });
+      }
+      return new Response(JSON.stringify({ data: { tweet_result_by_rest_id: { result: publicTweetRecord('alice', '321', 'First', 1234) } } }));
+    }
+    if (href.startsWith('https://api.x.com/graphql/NewQueryId456/TweetResultByRestId?')) {
+      const vars = JSON.parse(new URL(href).searchParams.get('variables')!);
+      assert.equal(vars.__relay_internal__pv__new, false);
+      return new Response(JSON.stringify({ data: { tweet_result_by_rest_id: { result: publicTweetRecord('alice', '321', 'After deploy', 1234) } } }));
+    }
+    throw Error('Unexpected request: ' + href);
+  };
+
+  // First call hits expired guest token (403), activates a second guest token, and succeeds.
+  assert.equal((await readPublicXOriginal('alice', '321', fetcher))?.text, 'First');
+  assert.equal(tokenSeq, 2);
+
+  // Simulate an X deployment rotating the query ID (422): refreshes shell + chunks and succeeds.
+  version = 'v2';
+  assert.equal((await readPublicXOriginal('alice', '321', fetcher))?.text, 'After deploy');
 });
